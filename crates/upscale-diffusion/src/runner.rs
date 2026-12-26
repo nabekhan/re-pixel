@@ -1,5 +1,8 @@
 //! The runner on the Craft AI engine contract: `ModelRunner` describes and loads, `LoadedModel` runs one tile.
 
+mod memory;
+use memory::{MemoryMode, gpu_work};
+
 use crate::config::{self, Config, DEFAULT_CREATIVITY, LATENT_CHANNELS, MAX_CREATIVITY};
 use crate::resize::bicubic;
 use crate::transformer::Transformer;
@@ -47,6 +50,7 @@ impl From<Fault> for AiError {
     fn from(fault: Fault) -> AiError {
         match fault {
             Fault::Cancelled => AiError::cancelled(),
+            Fault::Failed(why) if memory::allocation_failure(&why) => memory::out_of_memory(),
             Fault::Failed(why) => AiError::new(ErrorKind::Provider, format!("The graphics card could not finish the tile: {why}")),
         }
     }
@@ -305,11 +309,11 @@ impl ModelRunner for DiffusionRunner {
     }
 
     fn load(&self, weights: &Path) -> Result<Box<dyn LoadedModel>, AiError> {
-        Ok(Box::new(LoadedDiffusion::load(weights)?))
+        memory::load(weights)
     }
 
     fn memory_needed(&self, weights: &Path) -> Option<u64> {
-        memory_for(weights, Turns::for_this_computer())
+        memory_for(weights, MemoryMode::current().turns())
     }
 }
 
@@ -338,6 +342,7 @@ impl From<LoadError> for AiError {
     fn from(e: LoadError) -> AiError {
         match e {
             LoadError::Weights(w) => not_this_model(&w),
+            LoadError::Card(why) if memory::allocation_failure(&why) => memory::out_of_memory(),
             LoadError::Card(why) => AiError::unsupported(format!("The graphics card could not take the model: {why}")),
         }
     }
@@ -357,10 +362,9 @@ impl LoadedDiffusion {
         Self::load_on(transformer, quantize, TransformerEngine::from_env())
     }
 
-    /// As [`LoadedDiffusion::load_with`], with the transformer on `engine`, taking turns with the VAE as
-    /// [`Turns::for_this_computer`] says.
+    /// As [`LoadedDiffusion::load_with`], using the selected engine and Fine detail memory mode.
     pub fn load_on(transformer: &Path, quantize: bool, engine: TransformerEngine) -> Result<Self, AiError> {
-        Self::load_taking_turns(transformer, quantize, engine, Turns::for_this_computer())
+        MemoryMode::current().load(|turns| Self::load_taking_turns(transformer, quantize, engine, turns))
     }
 
     /// As [`LoadedDiffusion::load_on`], with `turns` saying whether the transformer on Burn takes turns with the VAE
@@ -388,7 +392,7 @@ impl LoadedDiffusion {
             return Err(no_card());
         }
         let stream = Lease::take();
-        let (network, vae, bf16) = stream.executes(|| -> Result<(Network, Vae, bool), AiError> {
+        let loaded = stream.executes(|| -> Result<(Network, Vae, bool), AiError> {
             let burn = BurnDevice::default();
             let bf16 = candle.is_some() || activations(&burn) == FloatDType::BF16;
             let network = match &candle {
@@ -396,19 +400,23 @@ impl LoadedDiffusion {
                     guarded(|| Transformer::load(&mut transformer_weights, &config, candle, quantize)).ok_or_else(|| card_failed("loading the model"))??,
                 )),
                 None if turns == Turns::On => Network::Waiting(Box::new(HostTransformer::read(&mut transformer_weights, &config, &burn, quantize)?)),
-                None => Network::Burn(Box::new(
-                    guarded(|| BurnTransformer::load(&mut transformer_weights, &config, &burn, quantize)).ok_or_else(|| card_failed("loading the model"))??,
-                )),
+                None => Network::Burn(Box::new(gpu_work("loading the model", || BurnTransformer::load(&mut transformer_weights, &config, &burn, quantize))??)),
             };
             let half = burn.supports_dtype(FloatDType::F16);
             // Taking turns, the card has memory of its own, which may be as little as 4 GB, so the VAE makes its large
             // layers in strips; a card that shares the computer's memory makes them whole, which is faster.
             let layers = if matches!(network, Network::Waiting(_)) { Layers::InStrips } else { Layers::Whole };
-            let vae = guarded(|| Vae::load(&mut vae_weights, &burn, LATENT_CHANNELS, half, layers))
-                .ok_or_else(|| card_failed("loading the model"))?
-                .map_err(|e| not_this_model(&e))?;
+            let vae = gpu_work("loading the model", || {
+                let vae = Vae::load(&mut vae_weights, &burn, LATENT_CHANNELS, half, layers)?;
+                burn.sync().map_err(|e| LoadError::Card(format!("{e:?}")))?;
+                Ok::<_, LoadError>(vae)
+            })??;
             Ok((network, vae, bf16))
-        })?;
+        });
+        if loaded.as_ref().is_err_and(memory::exhausted) {
+            memory::reclaim(&stream);
+        }
+        let (network, vae, bf16) = loaded?;
         let turns = if matches!(network, Network::Waiting(_)) { Turns::On } else { Turns::Off };
         let held = memory_for(transformer, turns).unwrap_or(0);
         Ok(LoadedDiffusion { config, transformer: network, engine, vae, held, bf16, stream })
@@ -463,14 +471,13 @@ impl LoadedDiffusion {
         let planes: Vec<Vec<f32>> = (0..3).map(|c| rgb.iter().skip(c).step_by(3).map(|v| f32::from(*v) / 255.0).collect()).collect();
         let enlarged: Vec<f32> = planes.iter().flat_map(|p| if scale == 1 { p.clone() } else { bicubic(p, s, s, tile, tile) }).collect();
         progress(2);
-        let latent = guarded(|| self.vae.encode(enlarged, tile, stop)).ok_or_else(|| card_failed("encoding the tile"))??;
+        let latent = gpu_work("encoding the tile", || self.vae.encode(enlarged, tile, stop))??;
         let lq: Vec<f32> = latent.iter().map(|v| v * SCALING).collect();
         progress(15);
-        let velocity = guarded(|| self.transformer.velocity(&lq, row, stop, &|i, n| progress(15 + (60 * i / n.max(1)) as u8)))
-            .ok_or_else(|| card_failed("running the model"))??;
+        let velocity = gpu_work("running the model", || self.transformer.velocity(&lq, row, stop, &|i, n| progress(15 + (60 * i / n.max(1)) as u8)))??;
         let t = t as f32;
         let corrected: Vec<f32> = lq.iter().zip(&velocity).map(|(z, v)| (z - t * v) / SCALING).collect();
-        let decoded = guarded(|| self.vae.decode(corrected, self.config.baked_latent_size, stop)).ok_or_else(|| card_failed("decoding the tile"))??;
+        let decoded = gpu_work("decoding the tile", || self.vae.decode(corrected, self.config.baked_latent_size, stop))??;
         // To 8 bits as the publisher's pipeline does: scaled, clamped and truncated.
         let area = tile * tile;
         let mut out = vec![0u8; area * 3];

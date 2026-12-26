@@ -254,7 +254,7 @@ struct Attention {
 
 impl Attention {
     /// One head over every position, in f32, queries in chunks.
-    fn forward(&self, x: Tensor<4>, device: &Device) -> Tensor<4> {
+    fn forward(&self, x: Tensor<4>, device: &Device) -> Result<Tensor<4>, Fault> {
         let [n, c, h, w] = x.dims();
         let l = h * w;
         let t = self.norm.forward(x.clone()).cast(FloatDType::F32).reshape([c, l]).transpose();
@@ -269,11 +269,11 @@ impl Attention {
             let len = ATTENTION_CHUNK.min(l - s);
             let scores = q.clone().slice([s..s + len, 0..c]).matmul(kt.clone()).mul_scalar(scale);
             parts.push(softmax(scores, 1).matmul(v.clone()));
-            let _ = device.sync();
+            device.sync().map_err(|e| Fault::Failed(format!("{e:?}")))?;
             s += len;
         }
         let o = apply(Tensor::cat(parts, 0), &self.out);
-        x + o.transpose().reshape([n, c, h, w]).cast(self.dtype)
+        Ok(x + o.transpose().reshape([n, c, h, w]).cast(self.dtype))
     }
 }
 
@@ -485,7 +485,6 @@ impl Vae {
         if rgb != 3 {
             return Err(WeightsError::Config("the VAE does not decode to RGB".to_owned()));
         }
-        let _ = device.sync();
         Ok(Vae {
             device: device.clone(),
             layers,
@@ -507,8 +506,8 @@ impl Vae {
         })
     }
 
-    fn sync(&self) {
-        let _ = self.device.sync();
+    fn sync(&self) -> Result<(), Fault> {
+        self.device.sync().map_err(|e| Fault::Failed(format!("{e:?}")))
     }
 
     /// `tile`: `[3, S, S]` in 0..1. Returns the latent's mean, `[C, S/8, S/8]`, not scaled.
@@ -518,18 +517,18 @@ impl Vae {
         for (res, ds) in &self.down {
             for r in res {
                 x = r.forward(x, self.layers);
-                self.sync();
+                self.sync()?;
             }
             if stop() {
                 return Err(Fault::Cancelled);
             }
             if let Some(c) = ds {
                 x = c.after_edge(&x, self.layers);
-                self.sync();
+                self.sync()?;
             }
         }
         let m = &self.encode_middle;
-        let x = m.second.forward(m.attention.forward(m.first.forward(x, self.layers), &self.device), self.layers);
+        let x = m.second.forward(m.attention.forward(m.first.forward(x, self.layers), &self.device)?, self.layers);
         let moments = self.encode_out.after_norm(&self.encode_norm, &x, self.layers);
         let moments = self.after_encoder.iter().fold(moments, |x, c| c.forward(x));
         let l = side / VAE_FACTOR;
@@ -545,19 +544,19 @@ impl Vae {
         let z = self.before_decoder.iter().fold(z, |x, c| c.forward(x));
         let m = &self.decode_middle;
         let first = m.first.forward(self.decode_in.forward(z), self.layers);
-        let mut x = m.second.forward(m.attention.forward(first, &self.device), self.layers);
-        self.sync();
+        let mut x = m.second.forward(m.attention.forward(first, &self.device)?, self.layers);
+        self.sync()?;
         for (res, us) in &self.up {
             for r in res {
                 x = r.forward(x, self.layers);
-                self.sync();
+                self.sync()?;
             }
             if stop() {
                 return Err(Fault::Cancelled);
             }
             if let Some(c) = us {
                 x = c.after_doubling(&x, self.layers);
-                self.sync();
+                self.sync()?;
             }
         }
         let img = self.decode_out.after_norm(&self.decode_norm, &x, self.layers).cast(FloatDType::F32).clamp(-1.0, 1.0).add_scalar(1.0).mul_scalar(0.5);

@@ -241,13 +241,13 @@ impl LoadedKlein {
                 let device = Device::default();
                 let texts = [&instructions.remove_dust.tokens, &instructions.colorize.tokens].map(Vec::as_slice);
                 let job = Job { texts, grid, noise: &noise[..sampler::STEPS] };
-                let network = Network::load(&mut file, &job, &device, turns)?;
+                let network = Network::load(&mut file, &job, &device, turns).map_err(|e| not_this_model(&e))?;
                 let layers = if turns == Turns::On { Layers::InStrips } else { Layers::Whole };
-                let vae = Vae::load(&mut vae_file, &device, LATENT, device.supports_dtype(FloatDType::F16), layers)?;
-                Ok((network, vae))
+                let vae = Vae::load(&mut vae_file, &device, LATENT, device.supports_dtype(FloatDType::F16), layers).map_err(|e| not_this_model(&e))?;
+                device.sync().map_err(|_| card_failed("loading the model"))?;
+                Ok::<_, AiError>((network, vae))
             })
             .ok_or_else(|| card_failed("loading the model"))?
-            .map_err(|e: WeightsError| not_this_model(&e))
         })?;
         if network.shape().patch != scale.mean.len() {
             return Err(not_this_model(&WeightsError::Config("the transformer and the VAE do not fit each other".to_owned())));
