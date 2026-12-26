@@ -629,12 +629,6 @@ impl Inference {
         self.devices_for(UpscaleModel::General)
     }
 
-    /// Whether installs make the graphics-card route RePixel's choice: where it was measured (macOS) and a card
-    /// answers now. Elsewhere it is registered as a choice but not preferred until it is measured there.
-    fn prefers_gpu() -> bool {
-        cfg!(target_os = "macos") && repixel_upscale_burn::graphics_card_answers()
-    }
-
     /// How many pixels of real context a tile needs around the part it keeps, so tiles join without seams.
     pub fn tile_context(&self) -> u32 {
         repixel_upscale_candle::RECEPTIVE_RADIUS
@@ -772,8 +766,8 @@ impl Inference {
         let feature = feature.map_err(install)?;
         // Both routes read the same file. The preferred one is registered first, so it is the one bound when the tool
         // had no choice yet.
-        let gpu = Inference::prefers_gpu();
         let card = repixel_upscale_burn::graphics_card_answers();
+        let gpu = card && (cfg!(target_os = "macos") || repixel_upscale_diffusion::linux_shared_gpu());
         let mut engines = vec![repixel_upscale_candle::ENGINE];
         if card {
             engines.insert(usize::from(!gpu), repixel_upscale_burn::ENGINE);

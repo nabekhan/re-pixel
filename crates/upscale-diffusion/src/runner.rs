@@ -121,6 +121,43 @@ pub fn graphics_card() -> Option<GraphicsCard> {
         .flatten()
 }
 
+/// Match the adapter Burn actually uses. Enumeration order can differ on multi-GPU systems.
+pub fn linux_adapter() -> Option<&'static burn::tensor::wgpu::wgpu::AdapterInfo> {
+    use burn::tensor::wgpu::wgpu::{AdapterInfo, Backends, DeviceType, Instance, InstanceDescriptor};
+    static ADAPTER: LazyLock<Option<AdapterInfo>> = LazyLock::new(|| {
+        guarded(|| {
+            let card = graphics_card()?;
+            let mut descriptor = InstanceDescriptor::new_without_display_handle();
+            let backends = Backends::VULKAN | Backends::GL;
+            descriptor.backends = backends;
+            let instance = Instance::new(descriptor);
+            let adapters = burn::tensor::try_read_sync(instance.enumerate_adapters(backends))?;
+            let mut matching = adapters.iter().map(|a| a.get_info()).filter(|a| {
+                a.name == card.name
+                    && card.pci.is_none_or(|id| id == (a.vendor, a.device))
+                    && matches!(a.device_type, DeviceType::IntegratedGpu | DeviceType::DiscreteGpu)
+            });
+            let mut info = matching.next()?;
+            for other in matching {
+                if other.device_type != info.device_type {
+                    return None;
+                }
+                if info.device_pci_bus_id != other.device_pci_bus_id {
+                    info.device_pci_bus_id.clear();
+                }
+            }
+            graphics_card_answers().then_some(info)
+        })
+        .flatten()
+    });
+    if cfg!(target_os = "linux") { ADAPTER.as_ref() } else { None }
+}
+
+/// Integrated adapters share the system's memory budget.
+pub fn linux_shared_gpu() -> bool {
+    linux_adapter().is_some_and(|a| a.device_type == burn::tensor::wgpu::wgpu::DeviceType::IntegratedGpu)
+}
+
 /// The PCI vendor and device ids in cubecl's fingerprint of a wgpu card, `spirv_{vendor}_{device}` in decimal.
 fn pci_ids(fingerprint: &str) -> Option<(u32, u32)> {
     let mut ids = fingerprint.strip_prefix("spirv_")?.split('_').map(str::parse::<u32>);

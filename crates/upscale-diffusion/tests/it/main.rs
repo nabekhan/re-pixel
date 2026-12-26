@@ -24,6 +24,13 @@ mod klein;
 /// is refused as "no graphics card answered"), and on GitHub's Windows runner it failed under these tests' kernels.
 fn gpu() -> bool {
     let answers = graphics_card().is_some() && graphics_card_answers();
+    if std::env::var("REPIXEL_GPU_REQUIRED").as_deref() == Ok("1") {
+        assert!(answers, "hardware GPU required for this test");
+        if cfg!(target_os = "linux") {
+            let adapter = repixel_upscale_diffusion::linux_adapter().expect("Burn needs a matching hardware adapter");
+            eprintln!("GPU: {} ({:?}, {:?})", adapter.name, adapter.device_type, adapter.backend);
+        }
+    }
     if !answers {
         eprintln!("skipped: no hardware graphics card answered");
     }

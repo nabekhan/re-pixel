@@ -90,8 +90,8 @@ enum Cmd {
         /// noisy or compressed; needs a graphics card), web-photo (downscaled, recompressed web photos; needs a
         /// graphics card), art (drawings, anime, cartoons), text (screenshots and scans, 2× per pass; needs a
         /// graphics card) or fine-detail (a generative model that draws new detail at 1×, 2× or 4×; the slowest by
-        /// far, about 40 s a 1024-px tile on an M4 and 45 s on an RTX 3070, longer on smaller cards; a Mac with 16 GB
-        /// of memory, or a Windows PC with 16 GB and a graphics card with 4 GB of its own: `models download fine-detail`).
+        /// far, about 40 s a 1024-px tile on an M4 and 45 s on an RTX 3070, longer on smaller cards).
+        /// Check requirements with `models terms fine-detail`.
         #[arg(long, value_enum, default_value_t = ModelArg::General)]
         model: ModelArg,
         /// How much new detail fine-detail draws: 0 (closest to the picture; for text and faces) to 8. Other models
@@ -182,7 +182,7 @@ enum ModelsCmd {
         /// Accept the model's terms (shown by `repixel-cli models terms`).
         #[arg(long)]
         accept_terms: bool,
-        /// Fine detail or the dust and color model on a Windows PC whose graphics card's memory cannot be read: you say the card
+        /// Fine detail or the dust and color model on a Windows or Linux PC whose dedicated graphics memory cannot be read: you say the card
         /// has at least 4 GB of its own, and install and run them on it at your own risk. Remembered for that card.
         #[arg(long)]
         accept_unread_card: bool,
@@ -233,15 +233,13 @@ enum DownloadArg {
     /// The compression-repair model (1xDeJPG RealPLKSR by Philip Hofmann, CC-BY-4.0; needs a graphics card).
     Compression,
     /// The model that removes dust and scratches, and colorizes (FLUX.2 [klein] 4B in 4 bits by Black Forest Labs,
-    /// Apache-2.0): about 2.6 GB; a Mac with Apple silicon and 16 GB of memory, or a Windows PC with 16 GB of memory and a
-    /// graphics card with 4 GB of its own. `colorize` names the same download.
+    /// Apache-2.0): about 2.6 GB. Check requirements with `models terms dust`. `colorize` names the same download.
     #[value(alias = "colorize")]
     Dust,
     /// The face restorer (GFPGAN v1.4) and its face finder (YuNet).
     Faces,
     /// The fine-detail model (Kandinsky ImageSR 2.0 by Kandinsky Lab, MIT; its VAE Apache-2.0): about 8.1 GB fetched,
-    /// converted to 4.2 GB kept; a Mac with Apple silicon and 16 GB of memory, or a Windows PC with 16 GB of memory and
-    /// a graphics card with 4 GB of its own.
+    /// converted to 4.2 GB kept. Check requirements with `models terms fine-detail`.
     FineDetail,
 }
 

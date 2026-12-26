@@ -63,8 +63,13 @@ pub struct Engine {
 /// tile after the app starts adds. On a Mac as a base Apple M4 takes them (docs/design/kandinsky-imagesr.md, steps 1
 /// and 2); on a PC as an RTX 3070 takes them, the model taking turns on its card: 44–47 s a tile, and 124 s for the
 /// first, loading included (docs/progress/2026-12-09-fine-detail-on-pcs.md).
-const FINE_DETAIL_TILE_SECONDS: f32 = if cfg!(target_os = "macos") { 40.0 } else { 45.0 };
-const FINE_DETAIL_SETUP_SECONDS: f32 = if cfg!(target_os = "macos") { 60.0 } else { 80.0 };
+const FINE_DETAIL_TIMING: Option<Timing> = if cfg!(target_os = "macos") {
+    Some(Timing { setup: 60.0, tile: 40.0 })
+} else if cfg!(windows) {
+    Some(Timing { setup: 80.0, tile: 45.0 })
+} else {
+    None
+};
 
 impl Engine {
     /// An engine with an empty queue and default settings.
@@ -612,7 +617,8 @@ impl Engine {
     fn expected(&self, model: UpscaleModel) -> Option<Timing> {
         match self.timings.get(&model) {
             Some(measured) => Some(Timing { setup: 0.0, tile: measured.tile }),
-            None => (model == UpscaleModel::FineDetail).then_some(Timing { setup: FINE_DETAIL_SETUP_SECONDS, tile: FINE_DETAIL_TILE_SECONDS }),
+            None if model == UpscaleModel::FineDetail => FINE_DETAIL_TIMING,
+            None => None,
         }
     }
 
@@ -631,7 +637,7 @@ impl Engine {
             None => repixel_inference::download_room(model.what()),
         }
         .map_err(not_ready)?;
-        let typical = (model == DownloadModel::FineDetail).then_some(Timing { setup: FINE_DETAIL_SETUP_SECONDS, tile: FINE_DETAIL_TILE_SECONDS });
+        let typical = if model == DownloadModel::FineDetail { FINE_DETAIL_TIMING } else { None };
         let needs = room.map(|room| Needs {
             disk: room.disk,
             disk_free: room.disk_free,
@@ -1550,7 +1556,9 @@ mod tests {
             panic!("an estimate")
         };
         assert_eq!(scale, 2, "the smallest native scale that reaches 2×");
-        assert!(!measured && setup_seconds > 0.0 && seconds.is_some(), "before any run: the typical figure, with the model's preparing");
+        assert!(!measured);
+        assert_eq!(seconds.is_some(), cfg!(any(windows, target_os = "macos")));
+        assert_eq!(setup_seconds > 0.0, seconds.is_some());
         let job = started(e.execute(Command::EnhanceRun { id: None, save: None }));
         assert_eq!(e.wait(job, WAIT).map(|j| j.state.clone()), Some(JobState::Finished));
         let seen = runner.seen.lock().unwrap().clone();

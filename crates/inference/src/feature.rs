@@ -438,6 +438,16 @@ fn hugging_face_file(filename: &str, path: &str, size_bytes: u64, sha256: &str, 
     }
 }
 
+fn large_requirements() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Needs a Mac with Apple silicon and at least 16 GB of memory."
+    } else if cfg!(target_os = "linux") {
+        "Needs a working Vulkan or OpenGL GPU and 15 GiB of reported system memory. Dedicated graphics cards need 4 GB of VRAM."
+    } else {
+        "Needs a graphics card with at least 4 GB of its own memory and a PC with at least 16 GB of memory."
+    }
+}
+
 /// The fine-detail tool: capability `image.upscale`, one source tile in, run on a Mac's graphics card by Candle and
 /// Burn. Its three files come from the publisher when the person asks; the transformer is converted to RePixel's
 /// 8-bit file when it is installed, then deleted.
@@ -496,11 +506,7 @@ pub fn fine_detail_feature() -> Result<Feature, String> {
                 repixel_upscale_diffusion::MODEL_ID,
                 FINE_DETAIL_LABEL,
                 false,
-                if cfg!(target_os = "macos") {
-                    "Needs a Mac with Apple silicon and at least 16 GB of memory. The transformer is converted to 8 bits when it is installed."
-                } else {
-                    "Needs a graphics card with at least 4 GB of its own memory and a PC with at least 16 GB of memory. The transformer is converted to 8 bits when it is installed."
-                },
+                &format!("{} The transformer is converted to 8 bits when it is installed.", large_requirements()),
             )],
             components: Vec::new(),
         }],
@@ -551,11 +557,7 @@ pub fn dust_feature() -> Result<Feature, String> {
         "black-forest-labs/FLUX.2-klein-4B",
         "The model's own VAE, by Black Forest Labs.",
     );
-    let needs = if cfg!(target_os = "macos") {
-        "Needs a Mac with Apple silicon and at least 16 GB of memory."
-    } else {
-        "Needs a graphics card with at least 4 GB of its own memory and a PC with at least 16 GB of memory."
-    };
+    let needs = large_requirements();
     let mut feature = upscale_tool(
         crate::DUST_ROLE,
         "Remove dust and scratches",

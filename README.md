@@ -105,7 +105,9 @@ System Settings → Privacy & Security → Open Anyway. On Windows, choose More 
 |---|---|---|
 | **macOS** | Apple silicon | Apple silicon and 16 GB of RAM |
 | **Windows** | A graphics card for most models; General and Art run without one | A graphics card with 4 GB of VRAM, and 16 GB of RAM |
-| **Linux** (preview) | Available; not yet measured | Not yet available. Fine detail was verified in a community test on an AMD Radeon RX 7900 XT |
+| **Linux** (preview) | General and Art can run on the CPU | Experimental. Hardware Vulkan or OpenGL GPU and 15 GiB of reported RAM. Dedicated cards need 4 GB of VRAM |
+
+Linux checks the GPU before downloading these large models. Integrated GPUs share system memory. If RePixel cannot read a dedicated card's memory, it asks you to confirm its capacity. See [Linux hardware checks](docs/hardware-support.md#linux-hardware-checks).
 
 Fine detail also needs disk space: an 8.1 GB download, about 13 GB free while it installs, and 4.2 GB kept after.
 Removing dust and scratches and Colorize share one 2.6 GB download. RePixel checks all of this before downloading either and tells you

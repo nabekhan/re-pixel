@@ -48,7 +48,9 @@ pub use klein::{
 };
 pub use quantize::{Q8_FORMAT, quantize_transformer};
 pub use resize::bicubic;
-pub use runner::{DiffusionRunner, GraphicsCard, LoadedDiffusion, TransformerEngine, Turns, graphics_card, graphics_card_answers};
+pub use runner::{
+    DiffusionRunner, GraphicsCard, LoadedDiffusion, TransformerEngine, Turns, graphics_card, graphics_card_answers, linux_adapter, linux_shared_gpu,
+};
 pub use weights::WeightsError;
 
 use std::sync::Arc;

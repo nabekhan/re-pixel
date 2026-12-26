@@ -4,8 +4,7 @@
 `realesr-general-x4v3` model runs there on the **graphics card through Burn** (wgpu with native Metal shaders): the
 route RePixel prefers on macOS. The processor route (Candle, with Apple's Accelerate, sharing tiles with Candle's own
 Metal kernels) remains for computers where no card answers. Both match an independent ONNX runtime within 1/255.
-Nothing else is verified: on Windows and Linux the graphics-card route is registered where a card answers but not
-preferred. Windows installers (x64, ARM64) are built and test-installed on GitHub's runners
+Windows registers the graphics card when one answers. General and Art default to the CPU there. Windows installers (x64, ARM64) are built and test-installed on GitHub's runners
 ([packaging/](../packaging/README.md)), which have no graphics card. On one Windows PC with a card (an NVIDIA RTX 3070,
 8 GB), every model has run in the CLI. Photo (both versions), Web photo, Text, Compression repair, Faces and Fine
 detail ran through Burn on Vulkan. General and Art ran on the processor through Candle, the route RePixel binds there.
@@ -21,9 +20,21 @@ memory ([below](#fine-detail-on-a-pc-2026-12-09-rtx-3070-8-gb), [4 GB](#fine-det
 Linux (a preview since 0.3.0) the window has run from source on one desktop, KDE on Wayland
 ([issue 7](https://github.com/juansebsol/re-pixel/issues/7)), and the packages are installed and their CLI run on
 GitHub's Ubuntu and Fedora machines, x86_64 and aarch64, which have no graphics card
-([progress](progress/2026-12-11-linux-packages.md)). Fine detail is refused there before anything is downloaded. In
-a community test with that check removed, it ran on an AMD Radeon RX 7900 XT: a 410 × 531 image enlarged 4× to
+([progress](progress/2026-12-11-linux-packages.md)). Machines without a hardware GPU cannot download the large models. In
+an earlier community test with the Linux restriction removed, it ran on an AMD Radeon RX 7900 XT: a 410 × 531 image enlarged 4× to
 1640 × 2124 in 429.4 s, without errors (reported 2026-12-15). No other model has been measured there.
+
+## Linux hardware checks
+
+RePixel matches Burn's selected GPU to a Vulkan or OpenGL adapter and checks that it can compute. Software renderers and unidentified adapters cannot download Fine detail or the shared dust and color model. Both need at least 15 GiB of reported RAM on Linux. A nominal 16 GB computer may reserve some RAM for hardware.
+
+General and Art prefer the GPU on integrated Linux systems. Dedicated cards use block transfers for large models and require 4 GB of graphics memory. If the driver does not expose its size, confirm the capacity before downloading. Linux time estimates appear after a local run.
+
+Run the synthetic GPU tests from the checkout before reporting hardware support. The flag makes a missing hardware adapter fail the test. Record the adapter and any skipped checks. Full model comparisons still require cached weights.
+
+```sh
+REPIXEL_GPU_REQUIRED=1 cargo test -p repixel-upscale-diffusion --test it -- --nocapture --test-threads=1
+```
 
 RePixel keeps two questions apart: what draws the window (the framework's wgpu renderer) and what runs a model
 (a Craft AI engine). A GPU that wgpu can draw on is not proof that an engine can run a given network on it. On

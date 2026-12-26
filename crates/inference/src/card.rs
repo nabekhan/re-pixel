@@ -20,6 +20,16 @@ pub(crate) fn this_card() -> Option<Card> {
     CARD.get_or_init(|| {
         // Said before the card is opened: a driver that crashes there ends the app without another word.
         log::info!("opening the graphics card for the models");
+        if cfg!(target_os = "linux") {
+            let adapter = repixel_upscale_diffusion::linux_adapter()?;
+            let bus = &adapter.device_pci_bus_id;
+            let memory = if !bus.is_empty() && bus.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') {
+                std::fs::read_to_string(format!("/sys/bus/pci/devices/{bus}/mem_info_vram_total")).ok().and_then(|s| s.trim().parse().ok())
+            } else {
+                None
+            };
+            return Some(Card { name: adapter.name.clone(), memory });
+        }
         let Some(card) = repixel_upscale_diffusion::graphics_card() else {
             log::info!("no graphics card answered");
             return None;
@@ -86,7 +96,7 @@ fn driver_memory(vendor: u32, device: u32) -> Option<u64> {
     memory_of(entries, vendor, device)
 }
 
-/// Off Windows nothing is read: a Mac's memory is its card's, and Linux is not offered Fine detail.
+/// Linux reads the selected PCI device above.
 #[cfg(not(windows))]
 fn driver_memory(_vendor: u32, _device: u32) -> Option<u64> {
     None
