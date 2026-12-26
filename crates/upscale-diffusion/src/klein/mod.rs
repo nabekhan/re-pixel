@@ -187,8 +187,9 @@ impl ModelRunner for KleinRunner {
 /// memory, and the transformer with it unless the two take turns.
 fn memory_for(vae: &Path, tile: u32, turns: Turns) -> Option<u64> {
     let held = std::fs::metadata(vae.with_file_name(KLEIN_FILE)).ok()?.len();
-    let vae = std::fs::metadata(vae).ok()?.len() * 3;
-    let pixels = u64::from(tile) * u64::from(tile);
+    let half = crate::runner::half_precision();
+    let held = crate::runner::scaled_bytes(held, 18, 16, half);
+    let (vae, pixels) = crate::runner::decoder_budget(std::fs::metadata(vae).ok()?.len(), u64::from(tile) * u64::from(tile), half);
     Some(match turns {
         Turns::Off => held + vae + pixels * WORKING_BYTES_PER_PIXEL,
         Turns::On => vae + pixels * STRIP_WORKING_BYTES_PER_PIXEL,

@@ -206,22 +206,23 @@ pub(crate) struct HostTransformer {
 
 impl HostTransformer {
     /// Reads the network from `weights` into the processor's memory, checking every name and shape against `config`.
-    pub(crate) fn read(weights: &mut Weights, config: &Config, quantize: bool) -> Result<HostTransformer, LoadError> {
-        Self::read_with(weights, config, quantize, Some)
+    pub(crate) fn read(weights: &mut Weights, config: &Config, device: &Device, quantize: bool) -> Result<HostTransformer, LoadError> {
+        Self::read_with(weights, config, device, quantize, |b| Ok(Some(b)))
     }
 
     /// As [`HostTransformer::read`], handing each block to `keep` as it is read; the blocks it gives back are kept.
     fn read_with(
         weights: &mut Weights,
         config: &Config,
+        device: &Device,
         quantize: bool,
-        mut keep: impl FnMut(HostBlock) -> Option<HostBlock>,
+        mut keep: impl FnMut(HostBlock) -> Result<Option<HostBlock>, LoadError>,
     ) -> Result<HostTransformer, LoadError> {
         let width = config.model_dim;
         let head = config.head_dim();
         let timesteps = config.baked_timesteps.len();
         let patch = LATENT_CHANNELS * 4;
-        let mut r = Reader { weights, quantize };
+        let mut r = Reader { weights, quantize, scheme: scheme(device) };
         let mut blocks = Vec::new();
         for i in 0..config.num_visual_blocks {
             let p = format!("visual_transformer_blocks.{i}");
@@ -237,7 +238,7 @@ impl HostTransformer {
                 modulation: r.floats(&format!("{p}.visual_modulation_table"), [timesteps, 6 * width])?,
                 bias: r.floats(&format!("{p}.xattn_bias_table"), [timesteps, width])?,
             };
-            blocks.extend(keep(block));
+            blocks.extend(keep(block)?);
         }
         if r.weights.has(&format!("visual_transformer_blocks.{}.self_attention.to_query.weight", config.num_visual_blocks)) {
             return Err(WeightsError::Config("the weights have more blocks than the configuration".to_owned()).into());
@@ -298,6 +299,7 @@ impl HostTransformer {
     ) -> Result<Vec<f32>, Fault> {
         let activations = activations(device);
         let network = self.assemble(Vec::new(), device, activations);
+        device.sync().map_err(|e| Fault::Failed(format!("{e:?}")))?;
         let uploaded = |b: &HostBlock| {
             let block = b.upload(device, activations);
             let _ = device.sync();
@@ -310,7 +312,7 @@ impl HostTransformer {
 
     /// The network on `device` with `blocks` already there.
     fn assemble(&self, blocks: Vec<Block>, device: &Device, activations: FloatDType) -> BurnTransformer {
-        let network = BurnTransformer {
+        BurnTransformer {
             embed: self.embed.upload(device, activations),
             blocks,
             time_embed: card(&self.time_embed, device),
@@ -326,15 +328,15 @@ impl HostTransformer {
             time_width: self.time_width,
             activations,
             device: device.clone(),
-        };
-        let _ = device.sync();
-        network
+        }
     }
 }
 
 /// The 8-bit form: signed values with one f16 scale per 32 along each row.
-fn scheme() -> QuantScheme {
-    QuantScheme::default().with_value(QuantValue::Q8S).per_block([32], ScaleDtype::F16)
+fn scheme(device: &Device) -> QuantScheme {
+    // The file stores half scales. Widen them exactly when the GPU cannot compile f16 dequantization shaders.
+    let scale = if device.supports_dtype(FloatDType::F16) { ScaleDtype::F16 } else { ScaleDtype::F32 };
+    QuantScheme::default().with_value(QuantValue::Q8S).per_block([32], scale)
 }
 
 /// Splits Q8_0 blocks (an f16 scale, then 32 signed bytes) into values and scales; `None` unless they are exactly the
@@ -356,6 +358,7 @@ fn unpack(packed: &[u8], values: usize) -> Option<(Vec<i8>, Vec<f32>)> {
 struct Reader<'a> {
     weights: &'a mut Weights,
     quantize: bool,
+    scheme: QuantScheme,
 }
 
 impl Reader<'_> {
@@ -390,7 +393,7 @@ impl Reader<'_> {
     /// An 8-bit layer from its Q8_0 blocks, `[output, input / 32 × 34]` bytes.
     fn quantized(&mut self, name: &str, packed: &[u8], prefix: &str, input: usize, output: usize, bias: bool) -> Result<HostLinear, LoadError> {
         let (values, scales) = unpack(packed, output * input).ok_or_else(|| WeightsError::Config(format!("{name} is not whole 8-bit blocks")))?;
-        let weight = TensorData::quantized(values, [output, input], scheme(), &scales, None);
+        let weight = TensorData::quantized(values, [output, input], self.scheme, &scales, None);
         // Appending the scales grew the buffer to about twice the values; while the weights wait in the processor's
         // memory between steps, a copy of exactly its bytes holds half as much.
         let weight = TensorData::try_from_bytes_vec(weight.as_bytes().to_vec(), [output, input], weight.dtype()).unwrap_or(weight);
@@ -410,12 +413,14 @@ impl BurnTransformer {
     pub(crate) fn load(weights: &mut Weights, config: &Config, device: &Device, quantize: bool) -> Result<BurnTransformer, LoadError> {
         let activations = activations(device);
         let mut blocks = Vec::with_capacity(config.num_visual_blocks);
-        let host = HostTransformer::read_with(weights, config, quantize, |b| {
+        let host = HostTransformer::read_with(weights, config, device, quantize, |b| {
             blocks.push(b.upload(device, activations));
-            let _ = device.sync();
-            None
+            device.sync().map_err(|e| LoadError::Card(format!("{e:?}")))?;
+            Ok(None)
         })?;
-        Ok(host.assemble(blocks, device, activations))
+        let network = host.assemble(blocks, device, activations);
+        device.sync().map_err(|e| LoadError::Card(format!("{e:?}")))?;
+        Ok(network)
     }
 
     fn tokens(&self) -> usize {

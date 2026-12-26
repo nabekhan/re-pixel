@@ -141,14 +141,28 @@ fn memory_for(transformer: &Path, turns: Turns) -> Option<u64> {
     let v = std::fs::metadata(transformer.with_file_name(VAE_FILE)).ok()?.len();
     let config = Config::read(&transformer.with_file_name(CONFIG_FILE)).ok()?;
     let (tile, blocks) = (config.tile() as u64, config.num_visual_blocks.max(1) as u64);
-    // Q8_0 keeps 34 bytes per 32 values, against 64 in BF16 (RePixel's file is 8-bit already); the VAE's BF16 file
-    // becomes an f32 encoder and an f16 decoder.
-    let held = if Weights::open(transformer).ok()?.holds(Dtype::U8) { t } else { t / 64 * 34 };
-    let (vae, working) = (v * 3, tile * tile * WORKING_BYTES_PER_PIXEL);
+    let half = half_precision();
+    let packed = Weights::open(transformer).ok()?.holds(Dtype::U8);
+    let held = scaled_bytes(t, if packed { 34 } else { 64 }, 32, half);
+    let (vae, pixels) = decoder_budget(v, tile * tile, half);
     Some(match turns {
-        Turns::Off => held + vae + working,
-        Turns::On => vae + (tile * tile * STRIP_WORKING_BYTES_PER_PIXEL).max(held / blocks + tile * tile * STEP_BYTES_PER_PIXEL),
+        Turns::Off => held + vae + pixels * WORKING_BYTES_PER_PIXEL,
+        Turns::On => vae + (pixels * STRIP_WORKING_BYTES_PER_PIXEL).max(held / blocks + tile * tile * STEP_BYTES_PER_PIXEL),
     })
+}
+
+pub(crate) fn half_precision() -> bool {
+    guarded(|| BurnDevice::default().supports_dtype(FloatDType::F16)).unwrap_or(false)
+}
+
+// The scale after each block occupies two bytes in the file and two or four on the GPU.
+pub(crate) fn scaled_bytes(bytes: u64, file_block: u64, values: u64, half: bool) -> u64 {
+    bytes.div_ceil(file_block) * (values + if half { 2 } else { 4 })
+}
+
+// Keep the existing f16 estimate and budget for twice the decoder workspace when it runs in f32.
+pub(crate) fn decoder_budget(file: u64, pixels: u64, half: bool) -> (u64, u64) {
+    if half { (file * 3, pixels) } else { (file * 4, pixels * 2) }
 }
 
 /// The engine that runs the transformer. The VAE runs on Burn either way.
@@ -344,7 +358,7 @@ impl LoadedDiffusion {
                 Some(candle) => Network::Candle(Box::new(
                     guarded(|| Transformer::load(&mut transformer_weights, &config, candle, quantize)).ok_or_else(|| card_failed("loading the model"))??,
                 )),
-                None if turns == Turns::On => Network::Waiting(Box::new(HostTransformer::read(&mut transformer_weights, &config, quantize)?)),
+                None if turns == Turns::On => Network::Waiting(Box::new(HostTransformer::read(&mut transformer_weights, &config, &burn, quantize)?)),
                 None => Network::Burn(Box::new(
                     guarded(|| BurnTransformer::load(&mut transformer_weights, &config, &burn, quantize)).ok_or_else(|| card_failed("loading the model"))??,
                 )),
