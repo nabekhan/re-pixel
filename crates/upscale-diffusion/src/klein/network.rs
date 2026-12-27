@@ -20,7 +20,7 @@
 
 use crate::gguf::{Gguf, Q4_BLOCK, Q4_BLOCK_BYTES, Stored, bf16};
 use crate::weights::WeightsError;
-use crate::{Fault, Turns};
+use crate::{Fault, LoadError, Turns};
 use burn::prelude::*;
 use burn::tensor::activation::silu;
 use burn::tensor::module::attention;
@@ -115,7 +115,7 @@ fn matrix(data: &TensorData, device: &Device) -> Tensor<2> {
 }
 
 impl HostBlock {
-    fn upload(&self, device: &Device) -> CardBlock {
+    fn upload(&self, device: &Device) -> Result<CardBlock, LoadError> {
         let row = |data: &TensorData| Tensor::<1>::from_data(data.clone(), device);
         let block = match self {
             Block::Double(streams) => Block::Double(Box::new(streams.each_ref().map(|s| Stream {
@@ -134,8 +134,8 @@ impl HostBlock {
                 narrow: matrix(narrow, device),
             },
         };
-        let _ = device.sync();
-        block
+        device.sync().map_err(|e| LoadError::Card(format!("uploading a block: {e:?}")))?;
+        Ok(block)
     }
 }
 
@@ -348,12 +348,12 @@ fn angles(head: usize, text: usize, grid: usize) -> Vec<f32> {
 impl Network {
     /// Reads the network from `file` for `job`, its blocks on `device` or waiting in the processor's memory as `turns`
     /// says.
-    pub(crate) fn load(file: &mut Gguf, job: &Job<'_>, device: &Device, turns: Turns) -> Result<Network, WeightsError> {
+    pub(crate) fn load(file: &mut Gguf, job: &Job<'_>, device: &Device, turns: Turns) -> Result<Network, LoadError> {
         let shape = Shape::read(file)?;
         let Shape { width, head, patch, .. } = shape;
         let numbers = job.texts[0].len();
         if numbers == 0 || !numbers.is_multiple_of(width) || job.texts.iter().any(|t| t.len() != numbers) {
-            return Err(WeightsError::Config(format!("a width of {width}, which is not the instructions'")));
+            return Err(WeightsError::Config(format!("a width of {width}, which is not the instructions'")).into());
         }
         let text = numbers / width;
         let steps = steps(file, width, job.noise)?;
@@ -362,7 +362,7 @@ impl Network {
         let (image_in, image_out) = (reader.matrix("img_in.weight", width, patch)?, reader.matrix("final_layer.linear.weight", patch, width)?);
         // On the card, each block's weights reach it before the next is read, so the processor holds one at a time.
         let blocks = match turns {
-            Turns::Off => Blocks::Card((0..shape.blocks()).map(|i| Ok(reader.block(i)?.upload(device))).collect::<Result<_, WeightsError>>()?),
+            Turns::Off => Blocks::Card((0..shape.blocks()).map(|i| reader.block(i)?.upload(device)).collect::<Result<_, LoadError>>()?),
             Turns::On => Blocks::Host((0..shape.blocks()).map(|i| reader.block(i)).collect::<Result<_, _>>()?),
         };
         let angles = angles(head, text, job.grid);
@@ -382,7 +382,7 @@ impl Network {
             half: if half { FloatDType::F16 } else { FloatDType::F32 },
             device: device.clone(),
         };
-        let _ = device.sync();
+        device.sync().map_err(|e| LoadError::Card(format!("{e:?}")))?;
         Ok(network)
     }
 
@@ -490,10 +490,10 @@ impl Network {
         if noisy.len() != squares * patch || source.len() != noisy.len() {
             return Err(unfit());
         }
-        let card = |b: &HostBlock| b.upload(&self.device);
+        let card = |b: &HostBlock| b.upload(&self.device).map_err(|e| Fault::Failed(e.to_string()));
         // Nothing is uploaded once the step has queued work: the first block goes to the card before the tokens do.
         let first = match &self.blocks {
-            Blocks::Host(blocks) => blocks.first().map(card),
+            Blocks::Host(blocks) => blocks.first().map(card).transpose()?,
             Blocks::Card(_) => None,
         };
         let on_card = CardStep {
@@ -502,7 +502,7 @@ impl Network {
             last: rows(&step.last, width, &self.device),
         };
         let tokens = Tensor::<2>::from_data(TensorData::new([noisy, source].concat(), [2 * squares, patch]), &self.device);
-        let _ = self.device.sync();
+        self.device.sync().map_err(|e| Fault::Failed(format!("{e:?}")))?;
         let mut state = State { pictures: tokens.matmul(self.image_in.clone()), words: text.clone(), joined: None };
         let after = |block: &CardBlock, state: State, done: usize| -> Result<State, Fault> {
             if stop() {
@@ -520,8 +520,8 @@ impl Network {
                 }
             }
             Blocks::Host(blocks) => {
-                for (i, block) in first.into_iter().chain(blocks.iter().skip(1).map(card)).enumerate() {
-                    state = after(&block, state, i + 1)?;
+                for (i, block) in first.into_iter().map(Ok).chain(blocks.iter().skip(1).map(card)).enumerate() {
+                    state = after(&block?, state, i + 1)?;
                 }
             }
         }
@@ -532,8 +532,7 @@ impl Network {
         };
         let [shift, scale] = &on_card.last;
         let velocity = Self::modulate(drawn, shift, scale).matmul(self.image_out.clone());
-        let velocity = velocity.into_data().try_into_vec::<f32>().map_err(|e| Fault::Failed(format!("reading the step back: {e:?}")))?;
-        self.device.memory_cleanup();
+        let velocity = crate::runner::read_back(velocity, "step")?;
         if velocity.len() == noisy.len() { Ok(velocity) } else { Err(unfit()) }
     }
 }

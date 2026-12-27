@@ -36,8 +36,14 @@ use std::borrow::Borrow;
 
 /// The epsilon of the modulated layer norms.
 const LAYER_NORM_EPS: f64 = 1e-5;
-/// The most one attention call's score matrix may take, counted in f32: as many heads go in at once as fit.
-const ATTENTION_SCORE_BYTES: usize = 64 << 20;
+/// The most one attention call's score matrix may take, counted in f32: as many heads go in at once as fit. One head
+/// on a 1024-px tile (64 MB); on Linux four (256 MB), which on an RTX 3090 takes the step from 7–8 s, varying, to a
+/// steady 4.4 s, the card's peak unchanged (docs/hardware-support.md).
+const ATTENTION_SCORE_BYTES: usize = if cfg!(target_os = "linux") { 256 << 20 } else { 64 << 20 };
+/// Whether the 8-bit layers' products and the attention run in f16 where the card computes in f16 and not in bf16
+/// (on Linux): about twice as fast on an RTX 3090 for the step, and as close to the publisher's results (48.06 dB
+/// against 48.09 dB in f32 on its reference crop). Elsewhere f32, as measured on Windows (RTX 3070).
+const HALF_PRODUCTS: bool = cfg!(target_os = "linux");
 
 /// The activations' type between steps: BF16, as in the publisher's pipeline, where `device` computes in it; f32
 /// elsewhere.
@@ -45,10 +51,22 @@ pub(crate) fn activations(device: &Device) -> FloatDType {
     if device.supports_dtype(FloatDType::BF16) { FloatDType::BF16 } else { FloatDType::F32 }
 }
 
+/// Whether the products and the attention run in f16 here, with `activations` between steps: where
+/// [`HALF_PRODUCTS`], the activations are f32 (the card has no bf16) and `device` computes in f16.
+fn half(device: &Device, activations: FloatDType) -> bool {
+    HALF_PRODUCTS && activations == FloatDType::F32 && device.supports_dtype(FloatDType::F16)
+}
+
+/// The type the 8-bit layers multiply in: f16 where [`half`], otherwise f32.
+fn products(device: &Device, activations: FloatDType) -> FloatDType {
+    if half(device, activations) { FloatDType::F16 } else { FloatDType::F32 }
+}
+
 /// A linear layer, `y = x Wᵀ + b`, with W kept transposed (`[in, out]`) and b as a row (`[1, out]`).
 enum Linear {
-    /// 8-bit weights; the bias in f32. Multiplies in f32 and gives `output`, the activations' type.
-    Quantized { weight: Tensor<2>, bias: Option<Tensor<2>>, output: FloatDType },
+    /// 8-bit weights; the bias in f32. Multiplies in `products` (f32, or f16 where [`products`] says) and gives
+    /// `output`, the activations' type.
+    Quantized { weight: Tensor<2>, bias: Option<Tensor<2>>, products: FloatDType, output: FloatDType },
     /// Weights and bias in `dtype` (the activations' type, or f32).
     Plain { weight: Tensor<2>, bias: Option<Tensor<2>>, dtype: FloatDType },
 }
@@ -57,8 +75,11 @@ impl Linear {
     /// `x`: `[tokens, in]`. The result `[tokens, out]` in the activations' type (quantized) or the layer's own.
     fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         match self {
-            Linear::Quantized { weight, bias, output } => {
-                let y = x.cast(FloatDType::F32).matmul(weight.clone());
+            Linear::Quantized { weight, bias, products, output } => {
+                let y = match products {
+                    FloatDType::F32 => x.cast(FloatDType::F32).matmul(weight.clone()),
+                    half => x.cast(*half).matmul(weight.clone()).cast(FloatDType::F32),
+                };
                 match bias {
                     Some(b) => y + b.clone(),
                     None => y,
@@ -143,9 +164,12 @@ impl HostLinear {
     fn upload(&self, device: &Device, activations: FloatDType) -> Linear {
         let row = |b: &TensorData| card::<1>(b, device).unsqueeze_dim::<2>(0);
         match self {
-            HostLinear::Quantized { weight, bias } => {
-                Linear::Quantized { weight: card::<2>(weight, device).transpose(), bias: bias.as_ref().map(row), output: activations }
-            }
+            HostLinear::Quantized { weight, bias } => Linear::Quantized {
+                weight: card::<2>(weight, device).transpose(),
+                bias: bias.as_ref().map(row),
+                products: products(device, activations),
+                output: activations,
+            },
             HostLinear::Plain { weight, bias, kind } => {
                 let dtype = if *kind == Kind::F32 { FloatDType::F32 } else { activations };
                 Linear::Plain { weight: card::<2>(weight, device).cast(dtype).transpose(), bias: bias.as_ref().map(|b| row(b).cast(dtype)), dtype }
@@ -185,12 +209,15 @@ impl HostBlock {
     }
 }
 
-/// The network's weights in the processor's memory, ready to go to a card a block at a time
-/// ([`HostTransformer::velocity_block_by_block`]): 4.2 GB when the blocks are 8-bit. A graphics card with memory of its
-/// own then holds one block at a time during the step, and the VAE's working memory the rest of the time.
+enum Blocks {
+    Cached(Vec<HostBlock>),
+    // The CPU and GPU share RAM here. Keep the checked file open and unpack one block per upload.
+    Stream { file: std::sync::Mutex<Weights>, config: Box<Config>, quantize: bool },
+}
+
 pub(crate) struct HostTransformer {
     embed: HostLinear,
-    blocks: Vec<HostBlock>,
+    blocks: Blocks,
     time_embed: TensorData,
     out_modulation: HostLinear,
     out: HostLinear,
@@ -205,41 +232,22 @@ pub(crate) struct HostTransformer {
 }
 
 impl HostTransformer {
-    /// Reads the network from `weights` into the processor's memory, checking every name and shape against `config`.
-    pub(crate) fn read(weights: &mut Weights, config: &Config, device: &Device, quantize: bool) -> Result<HostTransformer, LoadError> {
-        Self::read_with(weights, config, device, quantize, |b| Ok(Some(b)))
+    pub(crate) fn read(mut weights: Weights, config: &Config, device: &Device, quantize: bool, stream: bool) -> Result<Self, LoadError> {
+        let mut reader = Reader { weights: &mut weights, quantize, scheme: scheme(device) };
+        let mut host = Self::common(&mut reader, config)?;
+        host.blocks = if stream {
+            Blocks::Stream { file: std::sync::Mutex::new(weights), config: Box::new(config.clone()), quantize }
+        } else {
+            Blocks::Cached((0..config.num_visual_blocks).map(|i| reader.block(config, i)).collect::<Result<_, _>>()?)
+        };
+        Ok(host)
     }
 
-    /// As [`HostTransformer::read`], handing each block to `keep` as it is read; the blocks it gives back are kept.
-    fn read_with(
-        weights: &mut Weights,
-        config: &Config,
-        device: &Device,
-        quantize: bool,
-        mut keep: impl FnMut(HostBlock) -> Result<Option<HostBlock>, LoadError>,
-    ) -> Result<HostTransformer, LoadError> {
+    fn common(r: &mut Reader<'_>, config: &Config) -> Result<Self, LoadError> {
         let width = config.model_dim;
         let head = config.head_dim();
         let timesteps = config.baked_timesteps.len();
         let patch = LATENT_CHANNELS * 4;
-        let mut r = Reader { weights, quantize, scheme: scheme(device) };
-        let mut blocks = Vec::new();
-        for i in 0..config.num_visual_blocks {
-            let p = format!("visual_transformer_blocks.{i}");
-            let block = HostBlock {
-                query: r.linear(&format!("{p}.self_attention.to_query"), width, width, true, Kind::Block)?,
-                key: r.linear(&format!("{p}.self_attention.to_key"), width, width, true, Kind::Block)?,
-                value: r.linear(&format!("{p}.self_attention.to_value"), width, width, true, Kind::Block)?,
-                out: r.linear(&format!("{p}.self_attention.out_layer"), width, width, true, Kind::Block)?,
-                query_norm: r.floats(&format!("{p}.self_attention.query_norm.weight"), [head])?,
-                key_norm: r.floats(&format!("{p}.self_attention.key_norm.weight"), [head])?,
-                ff_in: r.linear(&format!("{p}.feed_forward.in_layer"), width, config.ff_dim, false, Kind::Block)?,
-                ff_out: r.linear(&format!("{p}.feed_forward.out_layer"), config.ff_dim, width, false, Kind::Block)?,
-                modulation: r.floats(&format!("{p}.visual_modulation_table"), [timesteps, 6 * width])?,
-                bias: r.floats(&format!("{p}.xattn_bias_table"), [timesteps, width])?,
-            };
-            blocks.extend(keep(block)?);
-        }
         if r.weights.has(&format!("visual_transformer_blocks.{}.self_attention.to_query.weight", config.num_visual_blocks)) {
             return Err(WeightsError::Config("the weights have more blocks than the configuration".to_owned()).into());
         }
@@ -262,7 +270,7 @@ impl HostTransformer {
         let shape = [1, grid * grid, head / 2, 1];
         Ok(HostTransformer {
             embed,
-            blocks,
+            blocks: Blocks::Cached(Vec::new()),
             time_embed,
             out_modulation,
             out,
@@ -278,7 +286,7 @@ impl HostTransformer {
     }
 
     /// The velocity, as [`BurnTransformer::velocity`] gives it, with the blocks sent to `device` one at a time from
-    /// the processor's memory, where the weights stay: each block's weights reach the card just before it runs and
+    /// memory or the checked file. Each block's weights reach the card just before it runs and
     /// leave it once it has, so the card holds one block (about 85 MB in 8 bits) instead of all fifty (4.2 GB). The
     /// same weights reach the card once per step either way.
     ///
@@ -302,12 +310,29 @@ impl HostTransformer {
         device.sync().map_err(|e| Fault::Failed(format!("{e:?}")))?;
         let uploaded = |b: &HostBlock| {
             let block = b.upload(device, activations);
-            let _ = device.sync();
-            block
+            device.sync().map_err(|e| Fault::Failed(format!("uploading a block: {e:?}")))?;
+            Ok(block)
         };
-        let mut rest = self.blocks.iter();
-        let first = rest.next().map(uploaded);
-        network.velocity_through(latent, row, stop, progress, self.blocks.len(), first.into_iter().chain(rest.map(uploaded)))
+        let count = match &self.blocks {
+            Blocks::Cached(blocks) => blocks.len(),
+            Blocks::Stream { config, .. } => config.num_visual_blocks,
+        };
+        let mut rest = (0..count).map(|i| {
+            if stop() {
+                return Err(Fault::Cancelled);
+            }
+            match &self.blocks {
+                Blocks::Cached(blocks) => uploaded(&blocks[i]),
+                Blocks::Stream { file, config, quantize } => {
+                    let mut weights = file.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut reader = Reader { weights: &mut weights, quantize: *quantize, scheme: scheme(device) };
+                    let block = reader.block(config, i).map_err(|e| Fault::Failed(e.to_string()))?;
+                    uploaded(&block)
+                }
+            }
+        });
+        let first = rest.next().transpose()?;
+        network.velocity_through(latent, row, stop, progress, count, first.into_iter().map(Ok).chain(rest))
     }
 
     /// The network on `device` with `blocks` already there.
@@ -362,6 +387,23 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    fn block(&mut self, config: &Config, i: usize) -> Result<HostBlock, LoadError> {
+        let (width, head, timesteps) = (config.model_dim, config.head_dim(), config.baked_timesteps.len());
+        let p = format!("visual_transformer_blocks.{i}");
+        Ok(HostBlock {
+            query: self.linear(&format!("{p}.self_attention.to_query"), width, width, true, Kind::Block)?,
+            key: self.linear(&format!("{p}.self_attention.to_key"), width, width, true, Kind::Block)?,
+            value: self.linear(&format!("{p}.self_attention.to_value"), width, width, true, Kind::Block)?,
+            out: self.linear(&format!("{p}.self_attention.out_layer"), width, width, true, Kind::Block)?,
+            query_norm: self.floats(&format!("{p}.self_attention.query_norm.weight"), [head])?,
+            key_norm: self.floats(&format!("{p}.self_attention.key_norm.weight"), [head])?,
+            ff_in: self.linear(&format!("{p}.feed_forward.in_layer"), width, config.ff_dim, false, Kind::Block)?,
+            ff_out: self.linear(&format!("{p}.feed_forward.out_layer"), config.ff_dim, width, false, Kind::Block)?,
+            modulation: self.floats(&format!("{p}.visual_modulation_table"), [timesteps, 6 * width])?,
+            bias: self.floats(&format!("{p}.xattn_bias_table"), [timesteps, width])?,
+        })
+    }
+
     /// The tensor `name` of `shape` in f32 (exact for BF16 and f32 files).
     fn floats<const D: usize>(&mut self, name: &str, shape: [usize; D]) -> Result<TensorData, LoadError> {
         let values = self.weights.floats(name, &shape)?;
@@ -413,11 +455,12 @@ impl BurnTransformer {
     pub(crate) fn load(weights: &mut Weights, config: &Config, device: &Device, quantize: bool) -> Result<BurnTransformer, LoadError> {
         let activations = activations(device);
         let mut blocks = Vec::with_capacity(config.num_visual_blocks);
-        let host = HostTransformer::read_with(weights, config, device, quantize, |b| {
-            blocks.push(b.upload(device, activations));
+        let mut reader = Reader { weights, quantize, scheme: scheme(device) };
+        let host = HostTransformer::common(&mut reader, config)?;
+        for i in 0..config.num_visual_blocks {
+            blocks.push(reader.block(config, i)?.upload(device, activations));
             device.sync().map_err(|e| LoadError::Card(format!("{e:?}")))?;
-            Ok(None)
-        })?;
+        }
         let network = host.assemble(blocks, device, activations);
         device.sync().map_err(|e| LoadError::Card(format!("{e:?}")))?;
         Ok(network)
@@ -464,16 +507,21 @@ impl BurnTransformer {
         // Given a scale, Burn always takes its plain attention (see the top).
         let options = || AttentionModuleOptions { scale: Some(1.0 / (d as f64).sqrt()), ..AttentionModuleOptions::default() };
         let per = (ATTENTION_SCORE_BYTES / (t * t * 4).max(1)).clamp(1, h);
-        if per == h {
-            return attention(q, k, v, None, None, options());
-        }
-        let mut parts = Vec::with_capacity(h.div_ceil(per));
-        for start in (0..h).step_by(per) {
-            let heads = start..(start + per).min(h);
-            let part = |x: &Tensor<4>| x.clone().slice([0..1, heads.clone(), 0..t, 0..d]);
-            parts.push(attention(part(&q), part(&k), part(&v), None, None, options()));
-        }
-        Tensor::cat(parts, 1)
+        // In f16 where [`half`], and back; otherwise in the activations' type, as they come.
+        let half = half(&self.device, self.activations);
+        let (q, k, v) = if half { (q.cast(FloatDType::F16), k.cast(FloatDType::F16), v.cast(FloatDType::F16)) } else { (q, k, v) };
+        let a = if per == h {
+            attention(q, k, v, None, None, options())
+        } else {
+            let mut parts = Vec::with_capacity(h.div_ceil(per));
+            for start in (0..h).step_by(per) {
+                let heads = start..(start + per).min(h);
+                let part = |x: &Tensor<4>| x.clone().slice([0..1, heads.clone(), 0..t, 0..d]);
+                parts.push(attention(part(&q), part(&k), part(&v), None, None, options()));
+            }
+            Tensor::cat(parts, 1)
+        };
+        if half { a.cast(self.activations) } else { a }
     }
 
     fn block(&self, b: &Block, x: Tensor<2>, row: usize) -> Tensor<2> {
@@ -495,7 +543,7 @@ impl BurnTransformer {
     /// The velocity for a scaled latent `[16 × L × L]` (channel-major) at table row `row`, as `[16 × L × L]`.
     /// `stop` is asked between blocks; `progress` hears each finished block.
     pub(crate) fn velocity(&self, latent: &[f32], row: usize, stop: &dyn Fn() -> bool, progress: &dyn Fn(usize, usize)) -> Result<Vec<f32>, Fault> {
-        self.velocity_through(latent, row, stop, progress, self.blocks.len(), self.blocks.iter())
+        self.velocity_through(latent, row, stop, progress, self.blocks.len(), self.blocks.iter().map(Ok))
     }
 
     /// [`BurnTransformer::velocity`] through the `count` blocks of `blocks`, taken one at a time: this network's own,
@@ -508,7 +556,7 @@ impl BurnTransformer {
         stop: &dyn Fn() -> bool,
         progress: &dyn Fn(usize, usize),
         count: usize,
-        blocks: impl Iterator<Item = B>,
+        blocks: impl Iterator<Item = Result<B, Fault>>,
     ) -> Result<Vec<f32>, Fault> {
         let (l, g, c) = (self.latent, self.latent / 2, LATENT_CHANNELS);
         if latent.len() != c * l * l || row >= self.timesteps {
@@ -528,8 +576,9 @@ impl BurnTransformer {
             if stop() {
                 return Err(Fault::Cancelled);
             }
-            x = self.block(b.borrow(), x, row);
+            x = self.block(b?.borrow(), x, row);
             sync("a block")?;
+            crate::runner::ease_pressure(&self.device);
             progress(i + 1, count);
         }
         let w = self.width;
@@ -537,8 +586,7 @@ impl BurnTransformer {
         let m = self.out_modulation.forward(silu(te));
         let (shift, scale) = (m.clone().slice([0..1, 0..w]), m.slice([0..1, w..2 * w]));
         let y = self.out.forward(self.modulate(x, shift, scale)).cast(FloatDType::F32);
-        let y = y.into_data().try_into_vec::<f32>().map_err(|e| Fault::Failed(format!("reading the velocity back: {e:?}")))?;
-        self.device.memory_cleanup();
+        let y = crate::runner::read_back(y, "velocity")?;
         if y.len() != g * g * 4 * c {
             return Err(Fault::Failed("the velocity came back the wrong size".to_owned()));
         }

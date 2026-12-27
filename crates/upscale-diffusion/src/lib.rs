@@ -10,7 +10,7 @@
 //! - On macOS the transformer uses Candle on Metal. On Linux and Windows it uses Burn. Both read the same
 //!   8-bit weights from RePixel's converted file ([`quantize_transformer`]) or quantize the publisher's BF16 file
 //!   as they read it. Burn uses f32 scales when the GPU lacks f16 shader support.
-//! - On macOS and Linux with integrated graphics the transformer stays resident by default. Other systems upload one block
+//! - On macOS the transformer stays resident by default. Other systems upload one block
 //!   at a time while the VAE processes large layers in strips ([`Turns`]). On Linux with integrated graphics,
 //!   `REPIXEL_FINE_DETAIL_MEMORY` selects automatic recovery (`auto`) or a fixed mode (`unified` or `low`).
 //! - Every call into Burn and Candle is guarded: a GPU failure is an error a person can read, not a crash. Cancel is
@@ -46,7 +46,8 @@ pub use klein::{
 pub use quantize::{Q8_FORMAT, quantize_transformer};
 pub use resize::bicubic;
 pub use runner::{
-    DiffusionRunner, GraphicsCard, LoadedDiffusion, TransformerEngine, Turns, graphics_card, graphics_card_answers, linux_adapter, linux_shared_gpu,
+    DiffusionRunner, GraphicsCard, LoadedDiffusion, TransformerEngine, Turns, graphics_card, graphics_card_answers, linux_adapter, linux_max_tile_pixels,
+    linux_shared_gpu,
 };
 pub use weights::WeightsError;
 

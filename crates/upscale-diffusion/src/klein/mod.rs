@@ -22,7 +22,6 @@ use crate::runner::{Lease, card_failed, file_name, graphics_card_answers, guarde
 use crate::vae::{Layers, Vae};
 use crate::weights::{Weights, WeightsError};
 use crate::{ENGINE, Turns};
-use burn::prelude::Device;
 use burn::tensor::{FloatDType, f16};
 use craft_ai_core::{AiError, CapabilityId, CapabilitySpec, InputRole, ModelId, ModelInfo, Output, Request};
 use craft_ai_engine::{LoadedModel, ModelRunner, RunContext};
@@ -238,10 +237,13 @@ impl LoadedKlein {
         let stream = Lease::take();
         let (network, vae) = stream.executes(|| {
             guarded(|| {
-                let device = Device::default();
+                let device = crate::runner::device();
                 let texts = [&instructions.remove_dust.tokens, &instructions.colorize.tokens].map(Vec::as_slice);
                 let job = Job { texts, grid, noise: &noise[..sampler::STEPS] };
-                let network = Network::load(&mut file, &job, &device, turns).map_err(|e| not_this_model(&e))?;
+                let network = Network::load(&mut file, &job, &device, turns).map_err(|e| match e {
+                    crate::LoadError::Weights(w) => not_this_model(&w),
+                    card => AiError::from(card),
+                })?;
                 let layers = if turns == Turns::On { Layers::InStrips } else { Layers::Whole };
                 let vae = Vae::load(&mut vae_file, &device, LATENT, device.supports_dtype(FloatDType::F16), layers).map_err(|e| not_this_model(&e))?;
                 device.sync().map_err(|_| card_failed("loading the model"))?;

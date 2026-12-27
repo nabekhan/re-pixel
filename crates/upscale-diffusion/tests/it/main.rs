@@ -439,7 +439,11 @@ fn the_8_bit_file_gives_what_quantizing_as_it_is_read_gives() {
     }
     let tile = scene(16);
     let from_publisher = LoadedDiffusion::load(&publisher).unwrap().upscale_rgb(&tile, 16, 4).unwrap();
-    let from_q8 = LoadedDiffusion::load(&q8).unwrap().upscale_rgb(&tile, 16, 4).unwrap();
+    let model = LoadedDiffusion::load(&q8).unwrap();
+    let from_q8 = model.upscale_rgb(&tile, 16, 4).unwrap();
+    if repixel_upscale_diffusion::linux_shared_gpu() {
+        assert_eq!(model.upscale_rgb(&tile, 16, 4).unwrap(), from_q8, "a second tile must reread the same packed blocks");
+    }
     assert_eq!(from_q8, from_publisher, "the same 8-bit weights either way");
 }
 
@@ -516,4 +520,28 @@ fn the_real_model_matches_the_publishers_pipeline() {
             assert!(db >= bar, "{engine:?}: x{scale} at strength {level}: {db:.2} dB");
         }
     }
+}
+
+/// Exercise the same loader and retry path the desktop app uses.
+#[test]
+fn the_installed_runner_matches_the_publisher_on_a_real_tile() {
+    use craft_ai_engine::ModelRunner;
+    let Some(weights) = real_model() else { return };
+    if !gpu() {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let mut model = DiffusionRunner::new().unwrap().load(&weights).unwrap();
+    let loaded = start.elapsed();
+    let out = model.run(&request(256, Some(4.into())), &RunContext::detached()).unwrap();
+    let elapsed = start.elapsed();
+    let Payload::Inline { data, .. } = &out[0].payload else { panic!("an inline picture") };
+    let image = decode(data).unwrap();
+    assert_eq!(image.dimensions(), (1024, 1024));
+    let ours = image.convert(ChannelLayout::Rgb, craft::image_codecs::SampleType::U8).into_data();
+    let reference = decode(include_bytes!("reference/x4-c4.png")).unwrap();
+    let theirs = reference.convert(ChannelLayout::Rgb, craft::image_codecs::SampleType::U8).into_data();
+    let db = psnr(&crop(&ours, 128, 128, 256), &theirs);
+    eprintln!("Load {loaded:?}, tile {:?}, {db:.2} dB from the publisher", elapsed - loaded);
+    assert!(db >= MIN_PSNR_F32);
 }

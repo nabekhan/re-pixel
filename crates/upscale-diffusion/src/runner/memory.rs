@@ -1,10 +1,25 @@
 //! Fine detail only. The other diffusion models have their own memory requirements.
 use super::{
-    AiError, BurnDevice, ErrorKind, LoadedDiffusion, LoadedModel, Output, Path, Request, RunContext, TransformerEngine, Turns, card_failed, guarded,
-    linux_shared_gpu,
+    AiError, ErrorKind, LoadedDiffusion, LoadedModel, Output, Path, Request, RunContext, TransformerEngine, Turns, card_failed, guarded, linux_shared_gpu,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+
+// Linux reports the percentage of time all productive work stalled on memory over the last ten seconds.
+fn stalled(text: &str) -> bool {
+    text.lines()
+        .find_map(|line| line.strip_prefix("full avg10="))
+        .and_then(|values| values.split_whitespace().next()?.parse::<f32>().ok())
+        .is_some_and(|percent| percent >= 1.0)
+}
+
+/// Already synchronized here. Return idle pages and leave a frame for the desktop during sustained stalls.
+pub(crate) fn ease_pressure(device: &super::BurnDevice) {
+    if super::apple_vulkan() && std::fs::read_to_string("/proc/pressure/memory").is_ok_and(|text| stalled(&text)) {
+        device.memory_cleanup();
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MemoryMode {
@@ -24,9 +39,9 @@ impl MemoryMode {
             return Self::Fixed(Turns::for_this_computer());
         }
         match setting {
-            Some("low") => Self::Fixed(Turns::On),
             Some("unified") => Self::Fixed(Turns::Off),
-            _ => Self::Adaptive,
+            Some("auto") => Self::Adaptive,
+            _ => Self::Fixed(Turns::On),
         }
     }
 
@@ -53,7 +68,7 @@ pub(super) fn out_of_memory() -> AiError {
 
 pub(super) fn allocation_failure(message: &str) -> bool {
     let compact: String = message.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
-    ["outofmemory", "outofdevicememory", "outofhostmemory", "memoryallocationfailed"].iter().any(|s| compact.contains(s))
+    ["outofmemory", "outofdevicememory", "outofhostmemory", "memoryallocationfailed", "cantallocatebufferofsize"].iter().any(|s| compact.contains(s))
 }
 
 pub(super) fn exhausted(error: &AiError) -> bool {
@@ -79,7 +94,8 @@ pub(super) fn load(weights: &Path) -> Result<Box<dyn LoadedModel>, AiError> {
 pub(super) fn reclaim(stream: &super::Lease) {
     let _ = guarded(|| {
         stream.executes(|| {
-            let device = BurnDevice::default();
+            let device = super::device();
+            // Cleanup must still run if the driver repeats the original allocation error.
             let _ = device.sync();
             device.memory_cleanup();
         })
@@ -137,6 +153,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_recent_system_wide_memory_stalls_trigger_cleanup() {
+        assert!(stalled("some avg10=8.50 avg60=2.00\nfull avg10=3.21 avg60=0.00"));
+        assert!(!stalled("some avg10=8.50 avg60=2.00\nfull avg10=0.00 avg60=9.10"));
+        assert!(!stalled("full avg10=?"));
+    }
+
+    #[test]
     fn sync_failure_releases_the_resident_model_and_retries_only_once() {
         use std::rc::Rc;
         let first = Rc::new(Turns::Off);
@@ -183,9 +206,12 @@ mod tests {
 
     #[test]
     fn only_automatic_mode_on_integrated_linux_retries_an_allocation_failure() {
+        let failed = crate::Fault::Failed("can't allocate buffer of size: 268435456".into());
+        assert!(exhausted(&AiError::from(failed)));
         let mut attempts = Vec::new();
         let oom: Result<(), AiError> = gpu_work("loading", || std::panic::resume_unwind(Box::new("VK_ERROR_OUT_OF_DEVICE_MEMORY")));
-        let result = MemoryMode::select(true, None).load(|turns| {
+        assert_eq!(MemoryMode::select(true, None), MemoryMode::Fixed(Turns::On));
+        let result = MemoryMode::select(true, Some("auto")).load(|turns| {
             attempts.push(turns);
             oom.clone()
         });
