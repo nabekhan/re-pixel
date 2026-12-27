@@ -42,7 +42,13 @@ pub(crate) struct Config {
     pub(crate) baked_visual_modulation: bool,
     #[serde(default)]
     pub(crate) visual_cond: bool,
+    /// The light version only: each block's attention heads and feed-forward width, which differ from block to block.
+    #[serde(default)]
+    pub(crate) flash_layout: Option<Vec<[usize; 2]>>,
 }
+
+/// The block before which the light version's bridge layer runs: where the publisher took blocks out.
+pub(crate) const BRIDGE_BLOCK: usize = 35;
 
 /// The latent channels of the VAE this transformer was trained with.
 pub(crate) const LATENT_CHANNELS: usize = 16;
@@ -84,7 +90,27 @@ impl Config {
         if self.baked_timesteps.is_empty() || self.baked_timesteps.iter().any(|t| !(0.0..1.0).contains(t)) {
             return Err("the baked timesteps must lie between 0 and 1".to_owned());
         }
+        let Some(layout) = &self.flash_layout else { return Ok(()) };
+        if layout.len() != self.num_visual_blocks || layout.len() <= BRIDGE_BLOCK {
+            return Err("the layout does not list this model's blocks".to_owned());
+        }
+        if layout.iter().any(|&[heads, ff]| heads == 0 || heads > self.model_dim / head || ff == 0 || ff > self.ff_dim) {
+            return Err("a block of the layout is wider than the model".to_owned());
+        }
         Ok(())
+    }
+
+    /// Whether this is the light version: blocks of different widths, neighbourhood attention and a bridge layer.
+    pub(crate) fn is_light(&self) -> bool {
+        self.flash_layout.is_some()
+    }
+
+    /// Block `i`'s attention heads and feed-forward width.
+    pub(crate) fn block(&self, i: usize) -> (usize, usize) {
+        match self.flash_layout.as_ref().and_then(|l| l.get(i)) {
+            Some(&[heads, ff]) => (heads, ff),
+            None => (self.model_dim / self.head_dim(), self.ff_dim),
+        }
     }
 
     /// The head width (the sum of the rotary axes).

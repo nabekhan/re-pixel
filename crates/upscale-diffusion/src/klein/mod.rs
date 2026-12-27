@@ -18,7 +18,7 @@ mod network;
 mod sampler;
 
 use crate::gguf::Gguf;
-use crate::runner::{Lease, card_failed, file_name, graphics_card_answers, guarded, tile_in, tile_out};
+use crate::runner::{Lease, card_failed, file_name, graphics_card_answers, guarded, no_card, on_card, tile_in, tile_out};
 use crate::vae::{Layers, Vae};
 use crate::weights::{Weights, WeightsError};
 use crate::{ENGINE, Turns};
@@ -187,9 +187,8 @@ impl ModelRunner for KleinRunner {
 /// memory, and the transformer with it unless the two take turns.
 fn memory_for(vae: &Path, tile: u32, turns: Turns) -> Option<u64> {
     let held = std::fs::metadata(vae.with_file_name(KLEIN_FILE)).ok()?.len();
-    let half = crate::runner::half_precision();
-    let held = crate::runner::scaled_bytes(held, 18, 16, half);
-    let (vae, pixels) = crate::runner::decoder_budget(std::fs::metadata(vae).ok()?.len(), u64::from(tile) * u64::from(tile), half);
+    let vae = std::fs::metadata(vae).ok()?.len() * 3;
+    let pixels = u64::from(tile) * u64::from(tile);
     Some(match turns {
         Turns::Off => held + vae + pixels * WORKING_BYTES_PER_PIXEL,
         Turns::On => vae + pixels * STRIP_WORKING_BYTES_PER_PIXEL,
@@ -231,23 +230,23 @@ impl LoadedKlein {
         let mut vae_file = Weights::open(vae_path).map_err(|e| not_this_model(&e))?;
         let scale = scale(&mut vae_file).map_err(|e| not_this_model(&e))?;
         if !graphics_card_answers() {
-            return Err(AiError::unsupported("No graphics card answered, so this model cannot run here."));
+            return Err(no_card());
         }
         let grid = side / TOKEN_PIXELS;
         let noise = sampler::schedule(grid * grid);
         let stream = Lease::take();
+        let device = Device::default();
         let (network, vae) = stream.executes(|| {
             guarded(|| {
-                let device = Device::default();
                 let texts = [&instructions.remove_dust.tokens, &instructions.colorize.tokens].map(Vec::as_slice);
                 let job = Job { texts, grid, noise: &noise[..sampler::STEPS] };
-                let network = Network::load(&mut file, &job, &device, turns).map_err(|e| not_this_model(&e))?;
+                let network = Network::load(&mut file, &job, &device, turns)?;
                 let layers = if turns == Turns::On { Layers::InStrips } else { Layers::Whole };
-                let vae = Vae::load(&mut vae_file, &device, LATENT, device.supports_dtype(FloatDType::F16), layers).map_err(|e| not_this_model(&e))?;
-                device.sync().map_err(|_| card_failed("loading the model"))?;
-                Ok::<_, AiError>((network, vae))
+                let vae = Vae::load(&mut vae_file, &device, LATENT, device.supports_dtype(FloatDType::F16), layers)?;
+                Ok((network, vae))
             })
-            .ok_or_else(|| card_failed("loading the model"))?
+            .ok_or_else(|| card_failed(&device, "loading the model"))?
+            .map_err(|e: WeightsError| not_this_model(&e))
         })?;
         if network.shape().patch != scale.mean.len() {
             return Err(not_this_model(&WeightsError::Config("the transformer and the VAE do not fit each other".to_owned())));
@@ -278,7 +277,8 @@ impl LoadedKlein {
         }
         let planes: Vec<f32> = (0..3).flat_map(|c| rgb.iter().skip(c).step_by(3).map(|v| f32::from(*v) / 255.0)).collect();
         progress(1);
-        let source = guarded(|| self.vae.encode(planes, side, stop)).ok_or_else(|| card_failed("encoding the tile"))??;
+        let device = Device::default();
+        let source = on_card(&device, "encoding the tile", || self.vae.encode(planes, side, stop))?;
         let source = sampler::tokens(&source, &self.scale, grid);
         // The noise is drawn as a picture of `patch` channels, and the tokens take it across them.
         let (patch, squares) = (self.scale.mean.len(), grid * grid);
@@ -291,13 +291,12 @@ impl LoadedKlein {
         };
         for step in 0..sampler::STEPS {
             let done = |block: usize| progress(5 + (85 * (step * blocks + block) / (sampler::STEPS * blocks).max(1)) as u8);
-            let velocity =
-                guarded(|| self.network.velocity(&picture, &source, At { text, step }, stop, &done)).ok_or_else(|| card_failed("running the model"))??;
+            let velocity = on_card(&device, "running the model", || self.network.velocity(&picture, &source, At { text, step }, stop, &done))?;
             let change = self.noise[step + 1] - self.noise[step];
             picture.iter_mut().zip(velocity).for_each(|(x, v)| *x += change * v);
         }
         let latent = sampler::latent(&picture, &self.scale, grid);
-        let decoded = guarded(|| self.vae.decode(latent, 2 * grid, stop)).ok_or_else(|| card_failed("decoding the tile"))??;
+        let decoded = on_card(&device, "decoding the tile", || self.vae.decode(latent, 2 * grid, stop))?;
         let mut out = vec![0u8; area * 3];
         for (c, plane) in decoded.chunks_exact(area).enumerate().take(3) {
             for (pixel, v) in out.as_chunks_mut::<3>().0.iter_mut().zip(plane) {

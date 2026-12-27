@@ -273,7 +273,7 @@ Built on 2026-12-06:
 - **The scales.** A runner can now have several native scales. The pipeline picks the smallest that reaches the size
   asked for, after any real-detail shrink, and the largest in chained passes beyond 4×. A 1.5× request runs at 2×
   and is resampled down; 1× restores at the picture's own size.
-- **The strength.** `enhance.set_creativity` (0 to 8, default 4) and `--creativity N` go to every tile as the
+- **The strength.** `enhance.set_creativity` (0 to 8, default 4; 6 for [the light version](#the-light-version)) and `--creativity N` go to every tile as the
   runner's `creativity` option. Results record the native `scale` and the `creativity`.
 - **The estimate.** `enhance.estimate` reports the model, scale, passes and tiles, worked out by the pipeline's own
   planning (the tests check it counts the tiles a run makes).
@@ -348,6 +348,25 @@ backgrounds showed the tiles as large, soft-edged rectangles.
 - **The runner is unchanged,** so its tiles are still compared with the publisher's.
 
 The measurements are in the [progress note](../progress/2026-12-22-fine-detail-tint.md).
+
+## The light version
+
+Kandinsky ImageSR 2.0 Flash (2026-12-18, MIT, pinned at revision `18fa6a871d88c80bc02c92cfe36e8d8eaf98bff6`) is the same design
+with half the weights: 2.03 billion parameters. It uses the same VAE file, timesteps and strength presets. What differs in the
+transformer:
+
+- 47 blocks, each with its own number of attention heads and feed-forward width, listed in its configuration
+  (`flash_layout`); the width between blocks stays 2560.
+- One joined layer for queries, keys and values in each block.
+- Attention within a neighbourhood: each token sees the 31 × 31 tokens around it. RePixel works in chunks of 16 × 16 tokens, each
+  against the tokens any of its members can see, with a mask for the rest (`neighborhood.rs`).
+- A linear layer (`bridge`) before block 35.
+
+The running activations are kept in f32 between blocks, as the publisher's code keeps them. Both engines run it, and on a PC it takes
+turns with the VAE, in the same short pieces of work, as the full version does. Against the publisher's code (the tests' four reference tiles, bar 42 dB): Candle 50.7–52.5 dB, Burn 49.5–52.1 dB.
+
+In the app it is Fine detail's light version, not a model of its own: one name in the list, and the choice in the download window
+([progress](../progress/2026-12-26-fine-detail-light.md)).
 
 ## How it fits RePixel
 

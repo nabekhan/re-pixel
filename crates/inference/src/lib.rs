@@ -34,10 +34,10 @@ pub use feature::{
     SOURCE_SHA256, TEXT_FILE, TEXT_LABEL, TEXT_WEIGHTS_FILE, WEB_PHOTO_BYTES, WEB_PHOTO_FILE, WEB_PHOTO_SHA256, WEIGHTS_FILE, WEIGHTS_FOLDER, art_feature,
     face_feature, repair_feature, text_feature, upscale_feature, web_photo_feature,
 };
-pub use feature::{DUST_LABEL, FINE_DETAIL_LABEL, FINE_DETAIL_Q8_BYTES, FINE_DETAIL_REVISION, dust_feature, fine_detail_feature};
+pub use feature::{DUST_LABEL, FINE_DETAIL_LABEL, FINE_DETAIL_LIGHT_REVISION, FINE_DETAIL_Q8_BYTES, FINE_DETAIL_REVISION, dust_feature, fine_detail_feature};
 pub use folder::{InstalledElsewhere, ModelsFolder};
-pub use repixel_core::UpscaleModel;
-pub use room::{FINE_DETAIL_MIN_CARD_MEMORY, FINE_DETAIL_MIN_MEMORY, Room, UnreadCard};
+pub use repixel_core::{FineDetailVersion, UpscaleModel};
+pub use room::{FINE_DETAIL_LIGHT_MIN_PC_MEMORY, FINE_DETAIL_MIN_CARD_MEMORY, FINE_DETAIL_MIN_MEMORY, Room, UnreadCard, computer_memory};
 pub use tile::{TileJob, TilePoll};
 
 pub use craft_ai_client::RoleStatus;
@@ -78,6 +78,8 @@ pub const DUST_ROLE: &str = "remove-dust";
 pub const FACE_ROLE: &str = "restore-faces";
 /// The fine-detail tool's role: a generative model that draws new detail while enlarging (Kandinsky ImageSR 2.0).
 pub const FINE_DETAIL_ROLE: &str = "upscale-fine-detail";
+/// The role of the fine-detail tool's light version (Kandinsky ImageSR 2.0 Flash).
+pub const FINE_DETAIL_LIGHT_ROLE: &str = "upscale-fine-detail-light";
 /// The fine-detail model's output tile side, in pixels.
 const FINE_DETAIL_TILE: u32 = 1024;
 
@@ -187,6 +189,19 @@ pub fn fine_detail_role() -> Result<Role, InferenceError> {
     upscale_tool_role(FINE_DETAIL_ROLE, "Upscale with fine detail")
 }
 
+/// The role of the fine-detail model's light version: the same tiles.
+pub fn fine_detail_light_role() -> Result<Role, InferenceError> {
+    upscale_tool_role(FINE_DETAIL_LIGHT_ROLE, "Upscale with fine detail (light)")
+}
+
+/// The role id of the tool that runs `version` of Fine detail.
+pub(crate) fn fine_detail_role_id(version: FineDetailVersion) -> &'static str {
+    match version {
+        FineDetailVersion::Full => FINE_DETAIL_ROLE,
+        FineDetailVersion::Light => FINE_DETAIL_LIGHT_ROLE,
+    }
+}
+
 /// The compression-repair role: one picture in, the same size out.
 pub fn repair_role() -> Result<Role, InferenceError> {
     upscale_tool_role(REPAIR_ROLE, "Repair compression")
@@ -236,6 +251,7 @@ pub struct Inference {
     dust: Role,
     faces: Role,
     fine_detail: Role,
+    fine_detail_light: Role,
     /// The shared store file, for installs and the models folder chosen in it.
     store: PathBuf,
     /// The models folder when none is chosen in the shared store (the one the shared layer suggests); also where the
@@ -266,6 +282,7 @@ impl Inference {
             dust: dust_role()?,
             faces: face_role()?,
             fine_detail: fine_detail_role()?,
+            fine_detail_light: fine_detail_light_role()?,
             store,
             default_models,
         })
@@ -292,6 +309,7 @@ impl Inference {
             dust: dust_role()?,
             faces: face_role()?,
             fine_detail: fine_detail_role()?,
+            fine_detail_light: fine_detail_light_role()?,
             store,
             default_models,
         })
@@ -307,6 +325,7 @@ impl Inference {
             UpscaleModel::Art => &self.art,
             UpscaleModel::Text => &self.text,
             UpscaleModel::FineDetail => &self.fine_detail,
+            UpscaleModel::FineDetailLight => &self.fine_detail_light,
         }
     }
 
@@ -446,33 +465,58 @@ impl Inference {
         self.status(UpscaleModel::FineDetail)
     }
 
-    /// Installs the fine-detail model from a copy of the publisher's transformer file at `transformer`, with its
-    /// configuration and VAE beside it under RePixel's names (`repixel_upscale_diffusion::CONFIG_FILE`, `VAE_FILE`).
+    /// The version Fine detail runs before anyone chooses one: the full one where it is installed and this computer has the
+    /// memory for it, or else the light one where that is installed; with neither, the one for this computer's memory. Opens
+    /// no graphics card, so it is quick.
+    pub fn fine_detail_version(&self) -> FineDetailVersion {
+        let recommended = recommended_fine_detail();
+        let installed = |v: &FineDetailVersion| self.running_file(self.role(v.model())).is_some();
+        let fit = FineDetailVersion::ALL.into_iter().filter(|v| *v == FineDetailVersion::Light || *v == recommended);
+        fit.into_iter().find(installed).unwrap_or(recommended)
+    }
+
+    /// Installs the fine-detail model from a copy of the publisher's transformer file at `transformer`, whose name says which
+    /// version it is, with its configuration and VAE beside it under RePixel's names (`repixel_upscale_diffusion::Version`,
+    /// `VAE_FILE`).
     /// Each file is checked against the pinned one; the transformer is converted to RePixel's 8-bit file in the models
     /// folder, which is checked in turn, loaded once on the graphics card and registered for its own tool. A copy
     /// outside the models folder is left where it is; RePixel's own downloaded copy is deleted once converted.
     pub fn install_fine_detail(&self, transformer: &Path) -> Result<Downloaded, InferenceError> {
-        self.install_fine_detail_in(transformer, false, &self.models_for_writing()?)
+        let version = match repixel_upscale_diffusion::Version::of(transformer) {
+            repixel_upscale_diffusion::Version::Full => FineDetailVersion::Full,
+            repixel_upscale_diffusion::Version::Light => FineDetailVersion::Light,
+        };
+        self.install_fine_detail_in(version, transformer, false, &self.models_for_writing()?)
     }
 
     /// [`Inference::install_fine_detail`] into the models folder `models`; `checked`: the files were checked as they
     /// were downloaded. The free disk is read where `models` is.
-    pub(crate) fn install_fine_detail_in(&self, transformer: &Path, checked: bool, models: &Path) -> Result<Downloaded, InferenceError> {
-        use repixel_upscale_diffusion::{QUANTIZED_FILE, TRANSFORMER_FILE};
+    pub(crate) fn install_fine_detail_in(
+        &self,
+        version: FineDetailVersion,
+        transformer: &Path,
+        checked: bool,
+        models: &Path,
+    ) -> Result<Downloaded, InferenceError> {
         let install = |e: String| InferenceError::Install(e);
-        self.refuse_second_copy(Downloadable::Upscaler(UpscaleModel::FineDetail), models)?;
+        let what = Downloadable::Upscaler(version.model());
+        let its = feature::fine_detail_files(version);
+        let q8_file = feature::fine_detail_q8_file(version);
+        self.refuse_second_copy(what, models)?;
         let folder = models.join(WEIGHTS_FOLDER);
         std::fs::create_dir_all(&folder).map_err(|e| install(format!("the models folder could not be made: {}", e.kind())))?;
-        let q8 = std::path::absolute(folder.join(QUANTIZED_FILE)).map_err(|e| install(e.kind().to_string()))?;
-        let converted = download::check(&q8, &feature::fine_detail_q8_file()).is_ok();
-        let writes = if converted { 0 } else { FINE_DETAIL_Q8_BYTES };
-        Large::FineDetail.fits(&room::Computer::this_one(Some(&self.default_models)), room::free_disk(&folder), writes).map_err(install)?;
+        let q8 = std::path::absolute(folder.join(its.quantized_file())).map_err(|e| install(e.kind().to_string()))?;
+        let converted = download::check(&q8, &q8_file).is_ok();
+        let writes = if converted { 0 } else { q8_file.size_bytes };
+        if let Some(large) = Large::of(version.model()) {
+            large.fits(&room::Computer::this_one(Some(&self.default_models)), room::free_disk(&folder), writes).map_err(install)?;
+        }
         if !repixel_upscale_diffusion::graphics_card_answers() {
             let card = if cfg!(target_os = "macos") { "a Mac's graphics card" } else { "a graphics card" };
             return Err(install(format!("Fine detail needs {card}, and none answered")));
         }
-        let published = download::files(Downloadable::Upscaler(UpscaleModel::FineDetail))?;
-        for file in published.iter().filter(|f| f.filename != TRANSFORMER_FILE) {
+        let published = download::files(what)?;
+        for file in published.iter().filter(|f| f.filename != its.transformer_file()) {
             let from = transformer.with_file_name(&file.filename);
             let to = folder.join(&file.filename);
             if !checked {
@@ -486,12 +530,13 @@ impl Inference {
         }
         if !converted {
             if !checked {
-                let publisher = published.iter().find(|f| f.filename == TRANSFORMER_FILE).ok_or_else(|| install("the tool lists no transformer".to_owned()))?;
+                let publisher =
+                    published.iter().find(|f| f.filename == its.transformer_file()).ok_or_else(|| install("the tool lists no transformer".to_owned()))?;
                 download::check(transformer, publisher)?;
             }
             let partial = q8.with_extension("safetensors.partial");
             repixel_upscale_diffusion::quantize_transformer(transformer, &partial).map_err(|e| install(e.to_string()))?;
-            if let Err(e) = download::check(&partial, &feature::fine_detail_q8_file()) {
+            if let Err(e) = download::check(&partial, &q8_file) {
                 let _ = std::fs::remove_file(&partial);
                 return Err(install(format!("the 8-bit file did not come out as this model's always does, so nothing was installed ({e})")));
             }
@@ -499,15 +544,15 @@ impl Inference {
         }
         drop(repixel_upscale_diffusion::LoadedDiffusion::load(&q8).map_err(|e| install(e.to_string()))?);
         // Only RePixel's own downloaded copy goes; a file the person pointed at stays theirs.
-        let own = std::path::absolute(folder.join(TRANSFORMER_FILE)).ok();
+        let own = std::path::absolute(folder.join(its.transformer_file())).ok();
         if own.is_some() && std::path::absolute(transformer).ok() == own && transformer.is_file() {
-            std::fs::remove_file(transformer).map_err(|e| install(format!("the 7.9 GB original could not be deleted: {}", e.kind())))?;
+            std::fs::remove_file(transformer).map_err(|e| install(format!("the publisher's original could not be deleted: {}", e.kind())))?;
         }
-        let feature = fine_detail_feature().map_err(install)?;
+        let feature = fine_detail_feature(version).map_err(install)?;
         let desk_client = AiClient::new(self.app.clone(), SharedStore::new(&self.store), Arc::new(EnvStore::new()));
         let desk = ToolDesk::new(desk_client, SharedStore::new(&self.store), None);
         let enabled = desk.enable_native_with(&feature, repixel_upscale_diffusion::ENGINE, &q8).map_err(|e| install(e.to_string()))?;
-        Ok(Downloaded { model: FINE_DETAIL_LABEL.to_owned(), bound: enabled.bound })
+        Ok(Downloaded { model: its.label().to_owned(), bound: enabled.bound })
     }
 
     /// Whether faces can be restored now, as the shared client resolves the face tool.
@@ -578,20 +623,22 @@ impl Inference {
             // Its receptive field is far wider than any tile's context: tiles are blended across their overlap.
             UpscaleModel::PhotoFast => Tiling { context: repixel_upscale_burn::PHOTO_OVERLAP, max_pixels: repixel_upscale_burn::RRDB_MAX_PIXELS, blends: true },
             // Fixed windows ([`Inference::windows`]), blended; the largest is the 1× window.
-            UpscaleModel::FineDetail => Tiling { context: 0, max_pixels: u64::from(FINE_DETAIL_TILE * FINE_DETAIL_TILE), blends: true },
+            UpscaleModel::FineDetail | UpscaleModel::FineDetailLight => {
+                Tiling { context: 0, max_pixels: u64::from(FINE_DETAIL_TILE * FINE_DETAIL_TILE), blends: true }
+            }
         }
     }
 
     /// The side, in input pixels, of the fixed windows `model` takes at `scale`, for a model that takes only one tile
     /// size (the fine-detail model's 1024-px output tile, divided by the scale); `None` for the others.
     pub fn windows(&self, model: UpscaleModel, scale: u32) -> Option<u32> {
-        (model == UpscaleModel::FineDetail && self.native_scales(model).contains(&scale)).then(|| FINE_DETAIL_TILE / scale)
+        (model.is_fine_detail() && self.native_scales(model).contains(&scale)).then(|| FINE_DETAIL_TILE / scale)
     }
 
     /// The scales `model` runs at natively: the fine-detail model's 1×, 2× and 4×, one for every other model.
     pub fn native_scales(&self, model: UpscaleModel) -> Vec<u32> {
         match model {
-            UpscaleModel::FineDetail => repixel_upscale_diffusion::SCALES.to_vec(),
+            UpscaleModel::FineDetail | UpscaleModel::FineDetailLight => repixel_upscale_diffusion::SCALES.to_vec(),
             other => vec![self.native_scale(other)],
         }
     }
@@ -601,7 +648,7 @@ impl Inference {
         match model {
             UpscaleModel::Text => 2,
             // Its largest; [`Inference::native_scales`] lists them all.
-            UpscaleModel::FineDetail => 4,
+            UpscaleModel::FineDetail | UpscaleModel::FineDetailLight => 4,
             UpscaleModel::General | UpscaleModel::Photo | UpscaleModel::PhotoFast | UpscaleModel::WebPhoto | UpscaleModel::Art => 4,
         }
     }
@@ -627,6 +674,12 @@ impl Inference {
     /// Where the General model runs on this computer, in a few words ("Metal GPU", "Metal GPU + CPU").
     pub fn devices_label(&self) -> Option<String> {
         self.devices_for(UpscaleModel::General)
+    }
+
+    /// Whether installs make the graphics-card route RePixel's choice: where it was measured (macOS) and a card
+    /// answers now. Elsewhere it is registered as a choice but not preferred until it is measured there.
+    fn prefers_gpu() -> bool {
+        cfg!(target_os = "macos") && repixel_upscale_burn::graphics_card_answers()
     }
 
     /// How many pixels of real context a tile needs around the part it keeps, so tiles join without seams.
@@ -717,10 +770,11 @@ impl Inference {
             Some(UpscaleModel::PhotoFast) => return self.install_photo_fast(file, models),
             Some(UpscaleModel::Art) => return self.install_srvgg(UpscaleModel::Art, file, models),
             Some(UpscaleModel::General) => return self.install_srvgg(UpscaleModel::General, file, models),
-            Some(UpscaleModel::FineDetail) => {
-                let done = self.install_fine_detail_in(file, false, models)?;
-                let weights = models.join(WEIGHTS_FOLDER).join(repixel_upscale_diffusion::QUANTIZED_FILE);
-                return Ok(Installed { which: UpscaleModel::FineDetail, model: done.model, weights, bound: done.bound });
+            Some(which @ (UpscaleModel::FineDetail | UpscaleModel::FineDetailLight)) => {
+                let version = FineDetailVersion::of(which).unwrap_or_default();
+                let done = self.install_fine_detail_in(version, file, false, models)?;
+                let weights = models.join(WEIGHTS_FOLDER).join(feature::fine_detail_files(version).quantized_file());
+                return Ok(Installed { which, model: done.model, weights, bound: done.bound });
             }
             None => {}
         }
@@ -766,8 +820,8 @@ impl Inference {
         let feature = feature.map_err(install)?;
         // Both routes read the same file. The preferred one is registered first, so it is the one bound when the tool
         // had no choice yet.
+        let gpu = Inference::prefers_gpu();
         let card = repixel_upscale_burn::graphics_card_answers();
-        let gpu = card && (cfg!(target_os = "macos") || repixel_upscale_diffusion::linux_shared_gpu());
         let mut engines = vec![repixel_upscale_candle::ENGINE];
         if card {
             engines.insert(usize::from(!gpu), repixel_upscale_burn::ENGINE);
@@ -933,7 +987,7 @@ impl Inference {
         if let Some(strength) = denoise.filter(|_| model == UpscaleModel::General) {
             request = request.with_param(repixel_upscale_candle::DENOISE_PARAM, serde_json::json!(f64::from(strength.clamp(0.0, 1.0))));
         }
-        if let Some(level) = creativity.filter(|_| model == UpscaleModel::FineDetail) {
+        if let Some(level) = creativity.filter(|_| model.is_fine_detail()) {
             request = request.with_param(repixel_upscale_diffusion::CREATIVITY_PARAM, serde_json::json!(level));
         }
         let plan = self.client.plan(role, request).map_err(|e| InferenceError::Run(e.to_string()))?;
@@ -944,10 +998,15 @@ impl Inference {
     }
 }
 
+/// The version of Fine detail for this computer: the light one where its memory is enough for that one only.
+pub fn recommended_fine_detail() -> FineDetailVersion {
+    room::recommended(&room::Computer::by_memory())
+}
+
 /// Why `model` cannot run on this computer whatever is installed: Fine detail where this computer does not meet its
 /// requirements ([`room`]), with what was accepted in the models folder `models`.
 fn refused_here(model: UpscaleModel, models: &Path) -> Option<String> {
-    if model == UpscaleModel::FineDetail { Large::FineDetail.offered(&room::Computer::this_one(Some(models))).err() } else { None }
+    Large::of(model).and_then(|large| large.offered(&room::Computer::this_one(Some(models))).err())
 }
 
 /// A route's label as people see the model: its name without where it runs (", graphics card", ", processor"),
@@ -997,7 +1056,8 @@ mod tests {
             text_feature(),
             repair_feature(),
             dust_feature(),
-            fine_detail_feature(),
+            fine_detail_feature(FineDetailVersion::Full),
+            fine_detail_feature(FineDetailVersion::Light),
             face_feature(),
         ];
         let mut tool_of = std::collections::HashMap::new();

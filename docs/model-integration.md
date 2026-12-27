@@ -39,7 +39,8 @@ repository **to the shared contract**, in crates meant to move upstream unchange
   with 8-bit weights, the VAE on Burn; both are guarded. It passes the shared runner conformance suite and matches
   the publisher's own pipeline within 46–50 dB. Registered with the client as the tool `upscale-fine-detail` and
   run through the engine, the command line and the panel (as "Fine detail", with its "New detail" strength; step 6
-  of [design/kandinsky-imagesr.md](design/kandinsky-imagesr.md)).
+  of [design/kandinsky-imagesr.md](design/kandinsky-imagesr.md)). Since 2026-12-26 the same runner also runs Kandinsky ImageSR 2.0
+  Flash (model `kandinsky-imagesr-2.0-flash`), Fine detail's light version, as the tool `upscale-fine-detail-light`.
 - `repixel-tiling` (L1): overlapped tile plans and exact reassembly, model-independent; since 2026-12-06 also
   quarter-overlapping windows blended by a boundary-aware Hann window, as Kandinsky ImageSR's pipeline tiles, for any
   model that takes one tile size (`TileRunner::windows` in `repixel-enhancement`). Unlike that pipeline,

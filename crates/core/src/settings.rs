@@ -2,7 +2,7 @@
 //! own, so one batch can mix models and sizes; an image opened later starts with the last settings chosen.
 
 use crate::{
-    Colorize, CoreError, DEFAULT_COLOR_STRENGTH, DEFAULT_CREATIVITY, Dimensions, DustRemoval, FaceRestore, MAX_CREATIVITY, ScaleRequest, SourceDetail,
+    Colorize, CoreError, DEFAULT_COLOR_STRENGTH, Dimensions, DustRemoval, FaceRestore, FineDetailVersion, MAX_CREATIVITY, ScaleRequest, SourceDetail,
     UpscaleModel,
 };
 use serde::{Deserialize, Serialize};
@@ -33,9 +33,9 @@ pub struct EnhanceSettings {
     pub colorize: Colorize,
     /// How strong its colours are, in percent of what the model draws.
     pub color_strength: u8,
-    /// How much new detail the fine-detail model draws, 0 (closest to the picture) to [`MAX_CREATIVITY`]. Other
-    /// models ignore it.
-    pub creativity: u8,
+    /// How much new detail the fine-detail model draws, 0 (closest to the picture) to [`MAX_CREATIVITY`]; not chosen
+    /// when `None`, which is [`FineDetailVersion::usual_creativity`] of the version that runs. Other models ignore it.
+    pub creativity: Option<u8>,
 }
 
 impl Default for EnhanceSettings {
@@ -51,7 +51,7 @@ impl Default for EnhanceSettings {
             dust: DustRemoval::default(),
             colorize: Colorize::default(),
             color_strength: DEFAULT_COLOR_STRENGTH,
-            creativity: DEFAULT_CREATIVITY,
+            creativity: None,
         }
     }
 }
@@ -74,8 +74,8 @@ impl EnhanceSettings {
         if self.color_strength > 100 {
             return Err(CoreError::InvalidColorStrength(self.color_strength));
         }
-        if self.creativity > MAX_CREATIVITY {
-            return Err(CoreError::InvalidCreativity(self.creativity));
+        if let Some(level) = self.creativity.filter(|level| *level > MAX_CREATIVITY) {
+            return Err(CoreError::InvalidCreativity(level));
         }
         Ok(())
     }
@@ -106,9 +106,14 @@ impl EnhanceSettings {
         (self.model == UpscaleModel::General).then(|| f32::from(self.denoise.min(100)) / 100.0)
     }
 
-    /// The strength the fine-detail model runs at, or `None` for a model that takes none.
-    pub fn creativity_level(&self) -> Option<u32> {
-        (self.model == UpscaleModel::FineDetail).then(|| u32::from(self.creativity.min(MAX_CREATIVITY)))
+    /// The strength `version` of Fine detail runs at: the one chosen, or else its own.
+    pub fn creativity_for(&self, version: FineDetailVersion) -> u8 {
+        self.creativity.unwrap_or(version.usual_creativity()).min(MAX_CREATIVITY)
+    }
+
+    /// The strength `model`, the one that runs, runs at; `None` for a model that takes none.
+    pub fn creativity_level(&self, model: UpscaleModel) -> Option<u32> {
+        FineDetailVersion::of(model).map(|version| u32::from(self.creativity_for(version)))
     }
 
     /// The sharpening as a fraction, 0 to 1.

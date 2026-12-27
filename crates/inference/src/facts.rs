@@ -82,6 +82,11 @@ pub fn model_facts(what: Downloadable) -> ModelFacts {
             training: Some("The Nomos-v2 dataset: 6,000 images, with JPEG compression added.".to_owned()),
             ..network("1xDeJPG RealPLKSR", "Philip Hofmann", 7_363_715, REAL_PLKSR)
         },
+        Downloadable::Upscaler(UpscaleModel::FineDetailLight) => ModelFacts {
+            name: "Kandinsky ImageSR 2.0 Flash".to_owned(),
+            parameters: Some(2_030_000_000),
+            ..model_facts(Downloadable::Upscaler(UpscaleModel::FineDetail))
+        },
         Downloadable::Upscaler(UpscaleModel::FineDetail) => ModelFacts {
             name: "Kandinsky ImageSR 2.0".to_owned(),
             maker: "Kandinsky Lab".to_owned(),

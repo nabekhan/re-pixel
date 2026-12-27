@@ -5,7 +5,7 @@
 //! the interface and the CLI can say "4x AI, then 1.5x resampling" instead of presenting the whole enlargement
 //! as AI detail.
 
-use crate::dimensions::{Dimensions, MAX_EDGE};
+use crate::dimensions::Dimensions;
 use crate::error::CoreError;
 use serde::{Deserialize, Serialize};
 
@@ -109,8 +109,9 @@ pub struct ScalePlan {
     pub source: Dimensions,
     /// The model's native factor.
     pub native: NativeScale,
-    /// What the model makes: the source times the native factor.
-    pub model_output: Dimensions,
+    /// What the model makes: the source's width and height times the native factor. A step on the way to `target`,
+    /// never a picture of its own, so the [`Dimensions`] limits do not apply to it.
+    pub model_output: (u32, u32),
     /// The size written out.
     pub target: Dimensions,
     /// How `model_output` becomes `target`.
@@ -119,10 +120,10 @@ pub struct ScalePlan {
 
 impl ScalePlan {
     /// Resolves `request` for `source` and a model of factor `native`. Errors when the request is malformed or
-    /// any size breaks the [`Dimensions`] limits; never panics.
+    /// the size it asks for breaks the [`Dimensions`] limits; never panics.
     pub fn new(source: Dimensions, request: ScaleRequest, native: NativeScale) -> Result<Self, CoreError> {
         let target = target_for(source, request)?;
-        let model_output = source.scaled_by(native.get())?;
+        let model_output = (source.width().saturating_mul(native.get()), source.height().saturating_mul(native.get()));
         let resample = resample_between(model_output, target);
         Ok(ScalePlan { source, native, model_output, target, resample })
     }
@@ -139,12 +140,12 @@ impl ScalePlan {
 
     /// The conventional factor on the width after the model (target / model output). 1 when none.
     pub fn resample_factor_x(&self) -> f64 {
-        f64::from(self.target.width()) / f64::from(self.model_output.width())
+        f64::from(self.target.width()) / f64::from(self.model_output.0)
     }
 
     /// The conventional factor on the height after the model (target / model output). 1 when none.
     pub fn resample_factor_y(&self) -> f64 {
-        f64::from(self.target.height()) / f64::from(self.model_output.height())
+        f64::from(self.target.height()) / f64::from(self.model_output.1)
     }
 }
 
@@ -154,9 +155,7 @@ fn target_for(source: Dimensions, request: ScaleRequest) -> Result<Dimensions, C
             if !factor.is_finite() || factor <= 0.0 {
                 return Err(CoreError::InvalidScaleFactor(factor.to_string()));
             }
-            let w = scaled_edge(source.width(), factor)?;
-            let h = scaled_edge(source.height(), factor)?;
-            Dimensions::from_u64(w, h)
+            Dimensions::from_u64(scaled_edge(source.width(), factor), scaled_edge(source.height(), factor))
         }
         ScaleRequest::Width { width } => {
             let height = proportional(source.height(), width, source.width());
@@ -170,14 +169,10 @@ fn target_for(source: Dimensions, request: ScaleRequest) -> Result<Dimensions, C
     }
 }
 
-/// `edge * factor`, rounded, at least 1. Errors before a cast could saturate.
-fn scaled_edge(edge: u32, factor: f64) -> Result<u64, CoreError> {
-    let v = (f64::from(edge) * factor).round();
-    if !v.is_finite() || v > f64::from(MAX_EDGE) {
-        // Report the overflow through the usual edge check.
-        return Ok(u64::from(MAX_EDGE) + 1);
-    }
-    Ok((v as u64).max(1))
+/// `edge * factor`, rounded, at least 1 and at most `u32::MAX`: far beyond the edge limit, so a size over it is
+/// refused with the size that was asked for.
+fn scaled_edge(edge: u32, factor: f64) -> u64 {
+    ((f64::from(edge) * factor).round().min(f64::from(u32::MAX)) as u64).max(1)
 }
 
 /// `value * num / den` rounded half up in integers, at least 1. `den` is never 0 (it is an edge of a valid
@@ -187,9 +182,9 @@ fn proportional(value: u32, num: u32, den: u32) -> u64 {
     ((u64::from(value) * u64::from(num) + den / 2) / den).max(1)
 }
 
-fn resample_between(model_output: Dimensions, target: Dimensions) -> Resample {
+fn resample_between(model_output: (u32, u32), target: Dimensions) -> Resample {
     use std::cmp::Ordering::{Equal, Greater, Less};
-    match (target.width().cmp(&model_output.width()), target.height().cmp(&model_output.height())) {
+    match (target.width().cmp(&model_output.0), target.height().cmp(&model_output.1)) {
         (Equal, Equal) => Resample::None,
         (Less | Equal, Less | Equal) => Resample::Down,
         (Greater | Equal, Greater | Equal) => Resample::Up,
@@ -200,6 +195,7 @@ fn resample_between(model_output: Dimensions, target: Dimensions) -> Resample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dimensions::MAX_EDGE;
     use proptest::prelude::*;
 
     fn d(w: u32, h: u32) -> Dimensions {
@@ -209,7 +205,7 @@ mod tests {
     #[test]
     fn native_scale_matches_request() {
         let plan = ScalePlan::new(d(640, 480), ScaleRequest::Factor { factor: 4.0 }, NativeScale::X4).unwrap();
-        assert_eq!(plan.model_output, d(2560, 1920));
+        assert_eq!(plan.model_output, (2560, 1920));
         assert_eq!(plan.target, d(2560, 1920));
         assert_eq!(plan.resample, Resample::None);
     }
@@ -260,11 +256,19 @@ mod tests {
 
     #[test]
     fn results_beyond_the_limits_are_errors() {
-        // 20000 x 20000 is valid, 4x of it is not.
+        // 20000 x 20000 is valid, 4x of it is not; the error names the size asked for.
         let r = ScalePlan::new(d(20_000, 20_000), ScaleRequest::Factor { factor: 4.0 }, NativeScale::X4);
-        assert!(matches!(r, Err(CoreError::EdgeTooLong { .. })));
+        assert!(matches!(r, Err(CoreError::EdgeTooLong { width: 80_000, height: 80_000, .. })));
         let r = ScalePlan::new(d(10, 10), ScaleRequest::Factor { factor: 1e300 }, NativeScale::X1);
         assert!(matches!(r, Err(CoreError::EdgeTooLong { .. })));
+    }
+
+    #[test]
+    fn an_allowed_size_is_planned_though_the_model_makes_more_than_the_limits() {
+        let plan = ScalePlan::new(d(24_000, 5_398), ScaleRequest::Factor { factor: 2.0 }, NativeScale::X4).unwrap();
+        assert_eq!(plan.target, d(48_000, 10_796));
+        assert!(plan.model_output.0 > MAX_EDGE);
+        assert_eq!(plan.resample, Resample::Down);
     }
 
     #[test]

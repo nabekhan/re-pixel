@@ -122,9 +122,14 @@ fn model(dir: &Path) -> PathBuf {
 
 /// The runner for tiles of [`TILE`], told one of two things, each eight tokens long.
 fn runner() -> KleinRunner {
+    runner_for(TILE)
+}
+
+/// [`runner`] for tiles of `tile` pixels.
+fn runner_for(tile: u32) -> KleinRunner {
     let mut values = Values(3);
     let mut told = || Instruction::from_tokens((0..8 * WIDTH).map(|_| values.next()).collect());
-    KleinRunner::with(Instructions { remove_dust: told(), colorize: told() }, TILE).unwrap()
+    KleinRunner::with(Instructions { remove_dust: told(), colorize: told() }, tile).unwrap()
 }
 
 /// The picture `loaded` draws for `request`, as RGB8.
@@ -191,11 +196,14 @@ fn taking_turns_on_the_card_draws_the_same_tile() {
     }
     let dir = tempfile::tempdir().unwrap();
     let weights = model(dir.path());
-    let [kept, turns] = [Turns::Off, Turns::On].map(|t| runner().load_taking_turns(&weights, t).unwrap());
-    let draw = |loaded: &LoadedKlein| loaded.draw_rgb(&scene(TILE), Edit::RemoveDust).unwrap();
-    let db = psnr(&draw(&turns), &draw(&kept));
-    eprintln!("taking turns: {db:.1} dB from everything on the card");
-    assert!(db > 45.0, "only rounding may differ: {db:.1} dB");
+    // Taking turns, the layers go over the tokens in pieces: the larger tile has more tokens than one piece takes.
+    for tile in [TILE, 384] {
+        let [kept, turns] = [Turns::Off, Turns::On].map(|t| runner_for(tile).load_taking_turns(&weights, t).unwrap());
+        let draw = |loaded: &LoadedKlein| loaded.draw_rgb(&scene(tile), Edit::RemoveDust).unwrap();
+        let db = psnr(&draw(&turns), &draw(&kept));
+        eprintln!("taking turns, {tile}-px tile: {db:.1} dB from everything on the card");
+        assert!(db > 45.0, "only rounding may differ on a {tile}-px tile: {db:.1} dB");
+    }
 }
 
 #[test]

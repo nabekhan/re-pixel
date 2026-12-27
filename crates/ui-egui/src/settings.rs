@@ -106,11 +106,25 @@ pub struct EnhancementPrefs {
     pub default_scale: String,
     /// Which model "Photo" runs: `"detailed"` (recommended) or `"faster"`.
     pub photo_model: String,
+    /// Which model "Fine detail" runs: `"full"`, `"light"`, or empty until one is installed or chosen, then the one for this
+    /// computer. Not shown in Preferences (Fine detail's own window).
+    pub fine_detail_model: String,
+}
+
+impl EnhancementPrefs {
+    /// Keeps `version` as the one Fine detail runs.
+    pub(crate) fn set_fine_detail_version(&mut self, version: repixel_core::FineDetailVersion) {
+        self.fine_detail_model = match version {
+            repixel_core::FineDetailVersion::Full => "full",
+            repixel_core::FineDetailVersion::Light => "light",
+        }
+        .to_owned();
+    }
 }
 
 impl Default for EnhancementPrefs {
     fn default() -> Self {
-        EnhancementPrefs { default_scale: "4".to_owned(), photo_model: "detailed".to_owned() }
+        EnhancementPrefs { default_scale: "4".to_owned(), photo_model: "detailed".to_owned(), fine_detail_model: String::new() }
     }
 }
 
@@ -164,6 +178,15 @@ impl Prefs {
         if self.enhancement.photo_model == "faster" { repixel_core::PhotoVersion::Faster } else { repixel_core::PhotoVersion::Detailed }
     }
 
+    /// Which model "Fine detail" runs, once one was installed or chosen.
+    pub fn fine_detail_version(&self) -> Option<repixel_core::FineDetailVersion> {
+        match self.enhancement.fine_detail_model.as_str() {
+            "full" => Some(repixel_core::FineDetailVersion::Full),
+            "light" => Some(repixel_core::FineDetailVersion::Light),
+            _ => None,
+        }
+    }
+
     /// The scale a session starts at, within the factors the panel offers.
     pub fn default_scale(&self) -> f64 {
         match self.enhancement.default_scale.as_str() {
@@ -195,6 +218,7 @@ pub(crate) fn document(saved: Prefs) -> Option<SettingsDocument<Prefs>> {
             .label("Photo model")
             .help("Detailed gives the most detail. Faster is about twice as fast, with softer results.")
             .choices(&[("detailed", "Detailed (recommended)"), ("faster", "Faster")]),
+        SettingRule::new("enhancement.fineDetailModel").hidden(),
         SettingRule::new("export.format").label("Format").choices(&[("png", "PNG"), ("jpeg", "JPEG")]),
         SettingRule::new("export.quality").label("JPEG quality").int(1..=100).shown_when("export.format", "jpeg"),
         SettingRule::new("export.suffix").label("Name suffix").help("Added to the file name: photo-repixel.png."),

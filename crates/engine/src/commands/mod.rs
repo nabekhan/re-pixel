@@ -5,8 +5,8 @@
 //! the code that runs them, never before.
 
 use repixel_core::{
-    Colorize, ComparisonMode, CropRatio, Dimensions, DustRemoval, ExportSpec, FaceRestore, ImageId, JobId, Orientation, PhotoVersion, Region, ScaleRequest,
-    SourceDetail, Straighten, UpscaleModel,
+    Colorize, ComparisonMode, CropRatio, Dimensions, DustRemoval, ExportSpec, FaceRestore, FineDetailVersion, ImageId, JobId, Orientation, PhotoVersion,
+    Region, ScaleRequest, SourceDetail, Straighten, UpscaleModel,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -186,7 +186,7 @@ pub enum Command {
     #[serde(rename = "models.install")]
     ModelsInstall { path: PathBuf },
     /// Downloads a model from its publisher and installs it, in the background. The face model's terms must be
-    /// accepted (`accept_terms`); `models.terms` shows every model's. On a Windows or Linux PC whose dedicated graphics memory
+    /// accepted (`accept_terms`); `models.terms` shows every model's. On a Windows PC whose graphics card's memory
     /// cannot be read, the fine-detail model is refused unless the person says the card has enough and accepts the
     /// risk (`accept_unread_card`, only where `models.terms` reports `unread_card: "may_accept"`); it is remembered
     /// for that card.
@@ -214,6 +214,10 @@ pub enum Command {
     /// Chooses which model "Photo" runs: the detailed one (recommended) or the faster one, for every image.
     #[serde(rename = "models.set_photo_version")]
     ModelsSetPhotoVersion { version: PhotoVersion },
+    /// Chooses which model "Fine detail" runs: the full one, or the light one for computers with less memory, for every
+    /// image. Installing one of them chooses it.
+    #[serde(rename = "models.set_fine_detail_version")]
+    ModelsSetFineDetailVersion { version: FineDetailVersion },
     /// Reports the folder models download and install into, the default one, and the models used from another folder.
     #[serde(rename = "models.folder")]
     ModelsFolder,
@@ -248,12 +252,17 @@ pub enum DownloadModel {
     Text,
     /// The compression-repair model (1xDeJPG RealPLKSR).
     Compression,
-    /// The model that removes dust and scratches, and colorizes (FLUX.2 [klein] 4B in 4 bits, Apache-2.0; about 2.6 GB).
+    /// The model that removes dust and scratches, and colorizes (FLUX.2 [klein] 4B in 4 bits, Apache-2.0; about 2.6 GB; a
+    /// Mac with 16 GB, or a Windows PC with 16 GB and a graphics card with 4 GB of its own).
     Dust,
     /// The face restorer (GFPGAN v1.4) with its face finder (YuNet).
     Faces,
-    /// The fine-detail model (Kandinsky ImageSR 2.0, MIT; about 8.1 GB fetched, 4.2 GB kept).
+    /// The fine-detail model (Kandinsky ImageSR 2.0, MIT; about 8.1 GB fetched, 4.2 GB kept; a Mac with 16 GB, or a
+    /// Windows PC with 16 GB and a graphics card with 4 GB of its own).
     FineDetail,
+    /// The fine-detail model's light version (Kandinsky ImageSR 2.0 Flash, MIT; about 4.2 GB fetched, 2.2 GB kept; a Mac with
+    /// 16 GB, or a Windows PC with 8 GB and a graphics card with 4 GB of its own).
+    FineDetailLight,
 }
 
 impl DownloadModel {
@@ -267,7 +276,13 @@ impl DownloadModel {
             UpscaleModel::Art => DownloadModel::Art,
             UpscaleModel::Text => DownloadModel::Text,
             UpscaleModel::FineDetail => DownloadModel::FineDetail,
+            UpscaleModel::FineDetailLight => DownloadModel::FineDetailLight,
         }
+    }
+
+    /// The version of Fine detail it downloads, if it does.
+    pub fn fine_detail_version(self) -> Option<FineDetailVersion> {
+        FineDetailVersion::ALL.into_iter().find(|v| DownloadModel::upscaler(v.model()) == self)
     }
 
     /// The model's name, as its download job is named.
@@ -283,6 +298,7 @@ impl DownloadModel {
             DownloadModel::Dust => "FLUX.2 [klein] 4B",
             DownloadModel::Faces => "GFPGAN v1.4",
             DownloadModel::FineDetail => "Kandinsky ImageSR 2.0",
+            DownloadModel::FineDetailLight => "Kandinsky ImageSR 2.0 Flash",
         }
     }
 
@@ -299,6 +315,7 @@ impl DownloadModel {
             DownloadModel::Dust => repixel_inference::Downloadable::Dust,
             DownloadModel::Faces => repixel_inference::Downloadable::Faces,
             DownloadModel::FineDetail => repixel_inference::Downloadable::Upscaler(UpscaleModel::FineDetail),
+            DownloadModel::FineDetailLight => repixel_inference::Downloadable::Upscaler(UpscaleModel::FineDetailLight),
         }
     }
 }
@@ -425,14 +442,14 @@ pub const COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         id: "enhance.set_model",
-        summary: "Choose the model: general (small, fast, for slightly soft photos), photo, web_photo (recompressed web photos), art, text, or fine_detail (draws new detail slowly, see models.terms for requirements)",
+        summary: "Choose the model: general (small, fast, for slightly soft photos), photo, web_photo (recompressed web photos), art, text, or fine_detail (draws new detail; slow, a Mac with 16 GB, or a Windows PC with a 4 GB graphics card and 16 GB, or 8 GB for its light version)",
         kind: CommandKind::Change,
         args: Some(r#"{"model": "general" | "photo" | "web_photo" | "art" | "text" | "fine_detail"}"#),
         needs_selection: false,
     },
     CommandInfo {
         id: "enhance.set_creativity",
-        summary: "Set how much new detail the fine-detail model draws, 0 (closest to the picture; for text and faces) to 8 (default 4)",
+        summary: "Set how much new detail the fine-detail model draws, 0 (closest to the picture; for text and faces) to 8 (until it is set: 4 with the full version, 6 with the light one)",
         kind: CommandKind::Change,
         args: Some(r#"{"level": 4}"#),
         needs_selection: false,
@@ -556,7 +573,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         id: "models.download",
-        summary: "Download a model (general, photo, photo_fast, web_photo, art, text, fine_detail, compression, dust or faces) from its publisher and install it, in the background; the face model's terms must be accepted, and on a PC whose graphics card's memory cannot be read the fine-detail and dust models' risk (accept_unread_card)",
+        summary: "Download a model (general, photo, photo_fast, web_photo, art, text, fine_detail, fine_detail_light, compression, dust or faces) from its publisher and install it, in the background; the face model's terms must be accepted, and on a PC whose graphics card's memory cannot be read the fine-detail and dust models' risk (accept_unread_card)",
         kind: CommandKind::Change,
         args: Some(r#"{"model": "faces", "accept_terms": true}"#),
         needs_selection: false,
@@ -580,6 +597,13 @@ pub const COMMANDS: &[CommandInfo] = &[
         summary: "Choose which model Photo runs: detailed (a transformer, the most detail; recommended) or faster (Real-ESRGAN x4plus, about twice as fast, softer)",
         kind: CommandKind::Change,
         args: Some(r#"{"version": "detailed" | "faster"}"#),
+        needs_selection: false,
+    },
+    CommandInfo {
+        id: "models.set_fine_detail_version",
+        summary: "Choose which model Fine detail runs: full (the most detail; recommended with 16 GB of memory) or light (half the size, for a PC with 8 GB of memory); installing one chooses it",
+        kind: CommandKind::Change,
+        args: Some(r#"{"version": "full" | "light"}"#),
         needs_selection: false,
     },
     CommandInfo {
@@ -660,6 +684,7 @@ impl Command {
             Command::ModelsInstallFiles { .. } => "models.install_files",
             Command::ModelsTerms { .. } => "models.terms",
             Command::ModelsSetPhotoVersion { .. } => "models.set_photo_version",
+            Command::ModelsSetFineDetailVersion { .. } => "models.set_fine_detail_version",
             Command::ModelsFolder => "models.folder",
             Command::ModelsSetFolder { .. } => "models.set_folder",
             Command::ModelsResetFolder => "models.reset_folder",
@@ -812,6 +837,11 @@ pub struct Needs {
     /// This computer's memory, where it can be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_here: Option<u64>,
+    /// Whether that is known to be less than the model needs, so it cannot be installed here, whatever else is changed.
+    pub short_of_memory: bool,
+    /// For a version of Fine detail: whether it is the one for this computer's memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<bool>,
     /// On a PC, the memory of its own the graphics card needs, in bytes; a Mac's card shares the computer's memory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub card_memory: Option<u64>,
@@ -827,7 +857,8 @@ pub struct Needs {
     /// Why it cannot be installed here, when it cannot; the download is refused with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
-    /// What a tile of the result typically takes, in seconds: on an Apple M4 on a Mac, on an RTX 3070 on a PC.
+    /// What a tile of the result typically takes, in seconds: on an Apple M4 on a Mac, on an RTX 3070 on a PC, both timed with
+    /// the full version of Fine detail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds_per_tile: Option<f32>,
     /// What preparing the model adds to its first run after each start, in seconds.
@@ -990,6 +1021,7 @@ mod tests {
             Command::ModelsInstallFiles { model: DownloadModel::General, paths: vec![PathBuf::from("/downloads/m.pth")], accept_terms: false },
             Command::ModelsTerms { model: DownloadModel::Faces },
             Command::ModelsSetPhotoVersion { version: PhotoVersion::Faster },
+            Command::ModelsSetFineDetailVersion { version: FineDetailVersion::Light },
             Command::ModelsFolder,
             Command::ModelsSetFolder { path: PathBuf::from("/Volumes/Big/AI models") },
             Command::ModelsResetFolder,

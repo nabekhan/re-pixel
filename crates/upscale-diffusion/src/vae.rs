@@ -23,10 +23,12 @@
 //! what a large convolution reads is made a strip at a time too (the group norm and SiLU before it, the decoder's
 //! doubling, the encoder's padding), and each strip is written into the output as it is made, so a full-size layer is
 //! held about once rather than three or four times over: what lets a card with 4 GB of its own take a 1024-px tile.
-//! It is a little slower and rounds a little differently; a Mac makes each layer whole ([`Layers::Whole`]).
+//! The card also draws the desktop, so it finishes a few strips before it is given more ([`crate::pieces`]). It is a
+//! little slower and rounds a little differently; a Mac makes each layer whole ([`Layers::Whole`]).
 
 use crate::Fault;
 use crate::config::VAE_FACTOR;
+use crate::runner::{read, sync};
 use crate::weights::{Weights, WeightsError};
 use burn::prelude::*;
 use burn::tensor::activation::{silu, softmax};
@@ -36,11 +38,18 @@ use burn::tensor::{FloatDType, TensorData};
 
 /// Output pixels per convolution strip.
 const STRIP_PIXELS: usize = 4096;
+/// Output pixels per strip of a 1×1 convolution where layers are made in strips ([`Layers::InStrips`]).
+const POINT_STRIP_PIXELS: usize = 32 * STRIP_PIXELS;
+/// Output pixels handed to the card before it finishes them, where layers are made in strips: handed over whole, the
+/// large layers left 1.5 s of work waiting on an M5 Pro ([`crate::pieces`]).
+const PIXELS_AT_ONCE: usize = 4 * STRIP_PIXELS;
 /// The group norms' groups and ε.
 const GROUPS: usize = 32;
 const NORM_EPS: f64 = 1e-6;
-/// Queries per step of the middle attention (2048 × 16384 scores in f32 is 128 MB).
+/// Queries per step of the middle attention (2048 × 16384 scores in f32 is 128 MB), and where layers are made in strips,
+/// so that a step keeps the card busy for less long ([`crate::pieces`]).
 const ATTENTION_CHUNK: usize = 2048;
+const ATTENTION_CHUNK_IN_STRIPS: usize = 512;
 /// The most a group norm's statistics read at once, counted in f32: as many groups go in at once as fit. The
 /// decoder's last layers are 256 channels of a 1024-px tile, which in f32 would be 1 GB at once, twice over.
 const NORM_STATS_BYTES: usize = 128 << 20;
@@ -74,23 +83,33 @@ fn rows(x: &Tensor<4>, a: usize, b: usize) -> Tensor<4> {
 impl Conv {
     /// The convolution of `x`, made in strips that are joined when the output is large.
     fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        self.of(&x, Layers::Whole)
+    }
+
+    /// The convolution of `x`, a large one made as `layers` says.
+    fn of(&self, x: &Tensor<4>, layers: Layers) -> Tensor<4> {
         let [_, _, h, w] = x.dims();
-        self.over([h, w], [0, 0], &|a, b| rows(&x, a, b), Layers::Whole)
+        self.over([h, w], [0, 0], &|a, b| rows(x, a, b), layers)
     }
 
     /// Output rows per strip for an input of `[height, width]` with `[right, bottom]` columns and rows of zeros
     /// added, and the output's height and width.
-    fn strips(&self, [h, w]: [usize; 2], [right, bottom]: [usize; 2]) -> (usize, usize, usize) {
+    fn strips(&self, [h, w]: [usize; 2], [right, bottom]: [usize; 2], layers: Layers) -> (usize, usize, usize) {
         let k = self.weight.dims()[2];
         let (s, p) = (self.stride, self.pad);
         let (ho, wo) = ((h + bottom + 2 * p - k) / s + 1, (w + right + 2 * p - k) / s + 1);
-        (if k == 1 { ho } else { (STRIP_PIXELS / wo.max(1)).max(1) }, ho, wo)
+        let pixels = match (k, layers) {
+            (1, Layers::Whole) => return (ho, ho, wo),
+            (1, Layers::InStrips) => POINT_STRIP_PIXELS,
+            _ => STRIP_PIXELS,
+        };
+        ((pixels / wo.max(1)).max(1), ho, wo)
     }
 
     /// Whether `layers` makes this convolution's input a strip at a time: in strips, and where the output takes more
     /// than one.
     fn in_strips(&self, layers: Layers, size: [usize; 2], added: [usize; 2]) -> bool {
-        let (rows, ho, _) = self.strips(size, added);
+        let (rows, ho, _) = self.strips(size, added, layers);
         layers == Layers::InStrips && rows < ho
     }
 
@@ -140,7 +159,7 @@ impl Conv {
     fn over(&self, [h, w]: [usize; 2], [right, bottom]: [usize; 2], input: &dyn Fn(usize, usize) -> Tensor<4>, layers: Layers) -> Tensor<4> {
         let [out, _, k, _] = self.weight.dims();
         let (s, p) = (self.stride, self.pad);
-        let (rows, ho, wo) = self.strips([h, w], [right, bottom]);
+        let (rows, ho, wo) = self.strips([h, w], [right, bottom], layers);
         let edged = |x: Tensor<4>, top: usize, below: usize| if right + top + below > 0 { x.pad((0, right, top, below), PadMode::Constant(0.0)) } else { x };
         if rows >= ho {
             return conv2d(edged(input(0, h), 0, bottom), self.weight.clone(), Some(self.bias.clone()), ConvOptions::new([s, s], [p, p], [1, 1], 1));
@@ -149,7 +168,7 @@ impl Conv {
         if layers == Layers::InStrips {
             output = Some(Tensor::<4>::empty([1, out, ho, wo], (&self.weight.device(), self.weight.dtype())));
         }
-        let mut r = 0;
+        let (mut r, mut waiting) = (0, 0);
         while r < ho {
             let n = rows.min(ho - r);
             let start = (r * s) as isize - p as isize;
@@ -162,6 +181,12 @@ impl Conv {
                 None => joined.push(strip),
             }
             r += n;
+            waiting += n * wo;
+            if layers == Layers::InStrips && waiting >= PIXELS_AT_ONCE {
+                // A card lost here is reported by the wait after the layer.
+                let _ = self.weight.device().sync();
+                waiting = 0;
+            }
         }
         output.unwrap_or_else(|| Tensor::cat(joined, 2))
     }
@@ -195,8 +220,12 @@ impl Norm {
     fn stats_within(&self, x: &Tensor<4>, bytes: usize) -> Stats {
         let [n, c, h, w] = x.dims();
         let (width, size) = (c / GROUPS, (c / GROUPS) * h * w);
+        // Each row's first, then the rows' together: the variance within the rows plus the variance between them. The
+        // card works on every row at once, where one number from each whole group keeps it busy a few at a time.
         let of = |groups: Tensor<4>, count: usize| {
-            let (var, mean) = groups.cast(FloatDType::F32).reshape([n, count, size]).var_mean_bias(2);
+            let (within, means) = groups.cast(FloatDType::F32).reshape([n, count, width * h, w]).var_mean_bias(3);
+            let (between, mean) = means.reshape([n, count, width * h]).var_mean_bias(2);
+            let var = within.reshape([n, count, width * h]).mean_dim(2) + between;
             (mean, var.add_scalar(NORM_EPS).sqrt())
         };
         let at_once = (bytes / (n * size * 4).max(1)).clamp(1, GROUPS);
@@ -234,7 +263,7 @@ impl Resnet {
         let h = self.conv1.after_norm(&self.norm1, &x, layers);
         let h = self.conv2.after_norm(&self.norm2, &h, layers);
         match &self.shortcut {
-            Some(c) => c.forward(x) + h,
+            Some(c) => c.of(&x, layers) + h,
             None => x + h,
         }
     }
@@ -254,7 +283,7 @@ struct Attention {
 
 impl Attention {
     /// One head over every position, in f32, queries in chunks.
-    fn forward(&self, x: Tensor<4>, device: &Device) -> Result<Tensor<4>, Fault> {
+    fn forward(&self, x: Tensor<4>, device: &Device, layers: Layers) -> Result<Tensor<4>, Fault> {
         let [n, c, h, w] = x.dims();
         let l = h * w;
         let t = self.norm.forward(x.clone()).cast(FloatDType::F32).reshape([c, l]).transpose();
@@ -263,13 +292,14 @@ impl Attention {
         let kt = apply(t.clone(), &self.key).transpose();
         let v = apply(t, &self.value);
         let scale = 1.0 / (c as f64).sqrt();
-        let mut parts = Vec::with_capacity(l.div_ceil(ATTENTION_CHUNK));
+        let chunk = if layers == Layers::InStrips { ATTENTION_CHUNK_IN_STRIPS } else { ATTENTION_CHUNK };
+        let mut parts = Vec::with_capacity(l.div_ceil(chunk));
         let mut s = 0;
         while s < l {
-            let len = ATTENTION_CHUNK.min(l - s);
+            let len = chunk.min(l - s);
             let scores = q.clone().slice([s..s + len, 0..c]).matmul(kt.clone()).mul_scalar(scale);
             parts.push(softmax(scores, 1).matmul(v.clone()));
-            device.sync().map_err(|e| Fault::Failed(format!("{e:?}")))?;
+            sync(device, "the middle attention")?;
             s += len;
         }
         let o = apply(Tensor::cat(parts, 0), &self.out);
@@ -485,6 +515,7 @@ impl Vae {
         if rgb != 3 {
             return Err(WeightsError::Config("the VAE does not decode to RGB".to_owned()));
         }
+        let _ = device.sync();
         Ok(Vae {
             device: device.clone(),
             layers,
@@ -507,7 +538,7 @@ impl Vae {
     }
 
     fn sync(&self) -> Result<(), Fault> {
-        self.device.sync().map_err(|e| Fault::Failed(format!("{e:?}")))
+        sync(&self.device, "the VAE")
     }
 
     /// `tile`: `[3, S, S]` in 0..1. Returns the latent's mean, `[C, S/8, S/8]`, not scaled.
@@ -528,12 +559,12 @@ impl Vae {
             }
         }
         let m = &self.encode_middle;
-        let x = m.second.forward(m.attention.forward(m.first.forward(x, self.layers), &self.device)?, self.layers);
+        let x = m.second.forward(m.attention.forward(m.first.forward(x, self.layers), &self.device, self.layers)?, self.layers);
         let moments = self.encode_out.after_norm(&self.encode_norm, &x, self.layers);
         let moments = self.after_encoder.iter().fold(moments, |x, c| c.forward(x));
         let l = side / VAE_FACTOR;
         let mean = moments.slice([0..1, 0..self.latent, 0..l, 0..l]).cast(FloatDType::F32);
-        let v = mean.into_data().try_into_vec::<f32>().map_err(|e| Fault::Failed(format!("reading the latent back: {e:?}")));
+        let v = read(mean, "reading the latent back");
         self.device.memory_cleanup();
         v
     }
@@ -544,7 +575,7 @@ impl Vae {
         let z = self.before_decoder.iter().fold(z, |x, c| c.forward(x));
         let m = &self.decode_middle;
         let first = m.first.forward(self.decode_in.forward(z), self.layers);
-        let mut x = m.second.forward(m.attention.forward(first, &self.device)?, self.layers);
+        let mut x = m.second.forward(m.attention.forward(first, &self.device, self.layers)?, self.layers);
         self.sync()?;
         for (res, us) in &self.up {
             for r in res {
@@ -560,7 +591,7 @@ impl Vae {
             }
         }
         let img = self.decode_out.after_norm(&self.decode_norm, &x, self.layers).cast(FloatDType::F32).clamp(-1.0, 1.0).add_scalar(1.0).mul_scalar(0.5);
-        let v = img.into_data().try_into_vec::<f32>().map_err(|e| Fault::Failed(format!("reading the picture back: {e:?}")));
+        let v = read(img, "reading the picture back");
         self.device.memory_cleanup();
         v
     }

@@ -9850,6 +9850,7 @@ dependencies = [
  "craft-ai-engine",
  "craft-ai-features",
  "cubecl-environment",
+ "cubecl-wgpu",
  "serde",
  "serde_json",
  "tempfile",

@@ -16,6 +16,7 @@ use craft_ai_features::GpuVendor;
 use cubecl_environment::stream::StreamId;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 /// The largest upscaler weights file the runner loads.
@@ -31,15 +32,33 @@ fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
     catch_unwind(AssertUnwindSafe(work)).ok()
 }
 
-/// Said when the GPU layer fails mid-way.
-fn card_failed(what: &str) -> AiError {
-    AiError::new(ErrorKind::Provider, format!("The graphics card stopped while {what}. Try again, or use the processor."))
+/// Said when the GPU layer fails while `doing` something on `device`: that it can be tried again, or, where the card is
+/// lost, that it cannot. Windows resets a card that does not let other work in within about two seconds, and what a
+/// program had open on it then fails until the program is started again. Waiting for the card reports that alone, not a
+/// calculation that went wrong.
+fn card_failed(device: &Device, doing: &str) -> AiError {
+    if matches!(guarded(|| device.sync()), Some(Ok(()))) {
+        AiError::new(ErrorKind::Provider, format!("The graphics card stopped while {doing}. Try again, or use the processor."))
+    } else {
+        card_lost()
+    }
+}
+
+/// Said when the card is lost.
+fn card_lost() -> AiError {
+    AiError::new(
+        ErrorKind::Provider,
+        "The graphics card stopped answering, and RePixel cannot use it again until it is restarted. Close RePixel and open it again.",
+    )
 }
 
 /// The stream the card check runs on, whichever thread asks. By default cubecl gives each thread a stream of its own,
 /// with memory pools it keeps after the thread ends, so work on the card runs on a stream that outlives threads: this
 /// one for the check, and each loaded model's own ([`Lease`]).
 static PROBE_STREAM: LazyLock<StreamId> = LazyLock::new(StreamId::allocate);
+
+/// Whether a graphics card has answered since the program started ([`graphics_card_answers`]).
+static ANSWERED: AtomicBool = AtomicBool::new(false);
 
 /// The streams of models that have been dropped. A stream keeps its memory pool after its model is gone, so the next
 /// model to load takes one of these before a new one is made: there are never more streams than models loaded at once.
@@ -69,7 +88,7 @@ impl Drop for Lease {
 /// Whether a graphics card answers one small calculation now. A computer without a usable card panics on the first
 /// operation rather than at start-up, so one is tried, guarded.
 pub fn graphics_card_answers() -> bool {
-    PROBE_STREAM
+    let answers = PROBE_STREAM
         .executes(|| {
             guarded(|| {
                 let device = Device::default();
@@ -77,7 +96,9 @@ pub fn graphics_card_answers() -> bool {
                 probe.sum().into_data().try_to_vec::<f32>().ok().and_then(|v| v.first().copied()) == Some(3.0)
             })
         })
-        .unwrap_or(false)
+        .unwrap_or(false);
+    ANSWERED.fetch_or(answers, Ordering::Relaxed);
+    answers
 }
 
 /// The network a weights file holds.
@@ -357,23 +378,23 @@ const DENOISE_STEP: f32 = 0.01;
 fn network(kind: Kind, bytes: &[u8], device: &Device) -> Result<Network, AiError> {
     Ok(match kind {
         Kind::Srvgg => guarded(|| Net::from_safetensors(bytes, device))
-            .ok_or_else(|| card_failed("loading the model"))?
+            .ok_or_else(|| card_failed(device, "loading the model"))?
             .map(Network::Srvgg)
             .map_err(|e| AiError::unsupported(format!("This is not Real-ESRGAN General v3: {e}")))?,
         Kind::RealPlksr => guarded(|| RealPlksr::from_safetensors(bytes, device))
-            .ok_or_else(|| card_failed("loading the model"))?
+            .ok_or_else(|| card_failed(device, "loading the model"))?
             .map(|net| Network::RealPlksr(Box::new(net)))
             .map_err(|e| AiError::unsupported(format!("This is not a RealPLKSR model: {e}")))?,
         Kind::Dat => guarded(|| Dat::from_safetensors(bytes, device))
-            .ok_or_else(|| card_failed("loading the model"))?
+            .ok_or_else(|| card_failed(device, "loading the model"))?
             .map(|net| Network::Dat(Box::new(net)))
             .map_err(|e| AiError::unsupported(format!("This is not a DAT model: {e}")))?,
         Kind::Rrdb => guarded(|| Rrdb::from_safetensors(bytes, device))
-            .ok_or_else(|| card_failed("loading the model"))?
+            .ok_or_else(|| card_failed(device, "loading the model"))?
             .map(|net| Network::Rrdb(Box::new(net)))
             .map_err(|e| AiError::unsupported(format!("This is not Real-ESRGAN x4plus: {e}")))?,
         Kind::Gfpgan => guarded(|| Gfpgan::from_safetensors(bytes, device))
-            .ok_or_else(|| card_failed("loading the model"))?
+            .ok_or_else(|| card_failed(device, "loading the model"))?
             .map(|net| Network::Gfpgan(Box::new(net)))
             .map_err(|e| AiError::unsupported(format!("This is not GFPGAN v1.4: {e}")))?,
     })
@@ -395,7 +416,9 @@ impl LoadedBurn {
         }
         let bytes = std::fs::read(weights).map_err(|_| AiError::unsupported("The model file is not readable."))?;
         if !graphics_card_answers() {
-            return Err(AiError::unsupported("No graphics card answered, so this route cannot run here. Use the processor route."));
+            // One that answered before has been lost since.
+            let none = || AiError::unsupported("No graphics card answered, so this route cannot run here. Use the processor route.");
+            return Err(if ANSWERED.load(Ordering::Relaxed) { card_lost() } else { none() });
         }
         let device = Device::default();
         // Only the General model's file has the weak-denoise sibling the denoise strength blends with.
@@ -422,7 +445,7 @@ impl LoadedBurn {
         let net = self
             .stream
             .executes(|| guarded(|| Net::from_safetensors(&blended, device)))
-            .ok_or_else(|| card_failed("loading the model"))?
+            .ok_or_else(|| card_failed(device, "loading the model"))?
             .map_err(|e| AiError::unsupported(format!("The blended weights are not Real-ESRGAN General v3: {e}")))?;
         self.net = Network::Srvgg(net);
         denoise.strength = strength;
@@ -448,7 +471,7 @@ impl LoadedBurn {
                 })
             })
             .flatten()
-            .ok_or_else(|| card_failed("upscaling"))
+            .ok_or_else(|| card_failed(device, "upscaling"))
     }
 
     /// The network's scale (1 for the face restorer).

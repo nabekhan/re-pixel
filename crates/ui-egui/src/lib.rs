@@ -19,6 +19,7 @@ mod app;
 pub mod commands;
 mod crop;
 mod download_failed;
+mod fine_detail;
 mod loader;
 mod log_file;
 mod menus;

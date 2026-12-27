@@ -52,7 +52,7 @@ compressed for this example (`samples/sample-compressed.jpg`). These screenshots
 
 ## Models
 
-RePixel uses ten models and ships none of them. Each one downloads from its publisher inside the app, under its own
+RePixel uses eleven models and ships none of them. Each one downloads from its publisher inside the app, under its own
 licence ([model licensing](docs/model-licensing.md), [model support](docs/model-support.md)).
 
 **Enlarge**
@@ -66,6 +66,7 @@ licence ([model licensing](docs/model-licensing.md), [model support](docs/model-
 | Art | [Real-ESRGAN Anime v3](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang and others | Drawings, anime and cartoons | 3 MB | BSD-3-Clause (code) |
 | Text | [2x Text2HD RealPLKSR](https://github.com/starinspace/StarinspaceUpscale) by asterixcool | Screenshots and scans | 30 MB | CC-BY-SA-4.0 |
 | Fine detail | [Kandinsky ImageSR 2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) by Kandinsky Lab | Generative: draws new detail; slow | 8.1 GB | MIT; its VAE Apache-2.0 |
+| Fine detail, light version | [Kandinsky ImageSR 2.0 Flash](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash) by Kandinsky Lab | The same with half the weights, for PCs with 8 GB of RAM; a little weaker on small faces and small text | 4.2 GB | MIT; its VAE Apache-2.0 |
 
 **Restore**
 
@@ -76,6 +77,8 @@ licence ([model licensing](docs/model-licensing.md), [model support](docs/model-
 | Remove dust and scratches, Colorize | [FLUX.2 \[klein\] 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) by Black Forest Labs, in 4 bits | Generative: cleans scanned film and prints (slow), and colorizes black and white photos | 2.6 GB for both | Apache-2.0 |
 
 - **Photo** runs its detailed model unless Photo model is set to Faster in Preferences.
+- **Fine detail** has two versions. Its download window recommends the one for your computer's RAM and greys out the full
+  one where there is too little.
 - **Denoise** uses a second file that comes with General. **Sharpen** uses no model.
 - **Licences:** Real-ESRGAN's and GFPGAN's publishers state no separate terms for their weights. GFPGAN was trained on a
   collection licensed for non-commercial use only, so RePixel shows its terms and asks you to accept them first.
@@ -104,12 +107,12 @@ System Settings → Privacy & Security → Open Anyway. On Windows, choose More 
 | | Upscaling models | Fine detail, Remove dust and scratches, Colorize |
 |---|---|---|
 | **macOS** | Apple silicon | Apple silicon and 16 GB of RAM |
-| **Windows** | A graphics card for most models; General and Art run without one | A graphics card with 4 GB of VRAM, and 16 GB of RAM |
-| **Linux** (preview) | General and Art can run on the CPU | Experimental. Hardware Vulkan or OpenGL GPU and 15 GiB of reported RAM. Dedicated cards need 4 GB of VRAM |
+| **Windows** | A graphics card for most models; General and Art run without one | A graphics card with 4 GB of VRAM, and 16 GB of RAM (8 GB for Fine detail's light version) |
+| **Linux** (preview) | Available; not yet measured | Not yet available. Fine detail was verified in a community test on an AMD Radeon RX 7900 XT |
 
-Linux checks the GPU before downloading these large models. Integrated GPUs share system memory. If RePixel cannot read a dedicated card's memory, it asks you to confirm its capacity. See [Linux hardware checks](docs/hardware-support.md#linux-hardware-checks).
-
-Fine detail also needs disk space: an 8.1 GB download, about 13 GB free while it installs, and 4.2 GB kept after.
+Fine detail also needs disk space: an 8.1 GB download, about 13 GB free while it installs, and 4.2 GB kept after. Its light
+version downloads 4.2 GB, needs about 7 GB free while it installs, and keeps 2.2 GB. The light version has not been tested on a
+Windows PC yet.
 Removing dust and scratches and Colorize share one 2.6 GB download. RePixel checks all of this before downloading either and tells you
 what is missing.
 

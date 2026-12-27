@@ -75,6 +75,8 @@ taken, so when a graphics driver ends the app the last line names the step. `RUS
   models status` says which one RePixel uses. Installing the model again moves an earlier processor-route install to
   the graphics card. `REPIXEL_DEVICES=cpu`, `gpu` or `both` chooses the devices of the Candle route, for measuring
   and diagnosing ([hardware-support.md](hardware-support.md)).
+- `REPIXEL_PRETEND_PC_MEMORY=8` shows a debug build the interface of a Windows PC with 8 GB of memory and a 4 GB graphics card:
+  what the download windows recommend, grey out and refuse. Release builds do not read it.
 - Fine detail's transformer runs on Candle (Metal) on a Mac and on Burn elsewhere, from the same 8-bit weights
   ([design/fine-detail-on-burn.md](design/fine-detail-on-burn.md)). `REPIXEL_FINE_DETAIL_ENGINE=burn` or `candle`
   picks the engine, to compare the two; the app and `repixel-cli` both read it.

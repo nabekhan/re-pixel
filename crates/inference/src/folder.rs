@@ -167,7 +167,7 @@ impl Inference {
     }
 
     /// Each of RePixel's tools: what downloads it, its role, and the file its install writes into the models folder.
-    fn tools(&self) -> [(Downloadable, &Role, &'static str); 10] {
+    fn tools(&self) -> [(Downloadable, &Role, &'static str); 11] {
         [
             (Downloadable::Upscaler(UpscaleModel::General), &self.upscale, WEIGHTS_FILE),
             (Downloadable::Upscaler(UpscaleModel::Photo), &self.photo, PHOTO_FILE),
@@ -176,6 +176,7 @@ impl Inference {
             (Downloadable::Upscaler(UpscaleModel::Art), &self.art, ART_WEIGHTS_FILE),
             (Downloadable::Upscaler(UpscaleModel::Text), &self.text, TEXT_WEIGHTS_FILE),
             (Downloadable::Upscaler(UpscaleModel::FineDetail), &self.fine_detail, repixel_upscale_diffusion::QUANTIZED_FILE),
+            (Downloadable::Upscaler(UpscaleModel::FineDetailLight), &self.fine_detail_light, repixel_upscale_diffusion::Version::Light.quantized_file()),
             (Downloadable::Repair, &self.repair, REPAIR_FILE),
             (Downloadable::Dust, &self.dust, repixel_upscale_diffusion::KLEIN_VAE_FILE),
             (Downloadable::Faces, &self.faces, FACE_WEIGHTS_FILE),

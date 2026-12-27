@@ -289,19 +289,25 @@ pub fn place(result: &mut [u8], width: u32, height: u32, channels: usize, scale:
 /// full weight in the core — and overlapping tiles are averaged by weight. Edges on the picture's border keep full
 /// weight, since the whole-picture run sees the same border. Every pixel is in some tile's core, so every pixel has
 /// a full-weight contributor.
+///
+/// It can hold the whole result, or only a band of its rows, for a result too large to be held whole: tiles are then
+/// added in reading order, and the rows no later tile reaches are taken out from the top ([`Blend::take_rows`]).
 pub struct Blend {
     width: u32,
     channels: usize,
+    /// The result's row the first row held stands for.
+    top: u32,
     sum: Vec<f32>,
     weight: Vec<f32>,
 }
 
 impl Blend {
-    /// An empty result of `width × height` (the result's size, at the model's scale) with `channels` per pixel.
+    /// An empty result of `width × height` (the result's size, at the model's scale, or a band of its first `height`
+    /// rows) with `channels` per pixel.
     pub fn new(width: u32, height: u32, channels: usize) -> Result<Self, TileError> {
         let pixels = buffer_len(width, height, 1)?;
         let values = pixels.checked_mul(channels).ok_or(TileError::TooLarge)?;
-        Ok(Blend { width, channels, sum: vec![0.0; values], weight: vec![0.0; pixels] })
+        Ok(Blend { width, channels, top: 0, sum: vec![0.0; values], weight: vec![0.0; pixels] })
     }
 
     /// Adds `tile`'s model output (`output`, the tile's input rect at `scale`). `source` is the picture's size and
@@ -358,7 +364,9 @@ impl Blend {
     /// Adds `output` (the tile's input rect at `scale`, checked by the caller) weighted by `wx[x] · wy[y]`.
     fn add_weighted(&mut self, tile: &Tile, scale: u32, wx: &[f32], wy: &[f32], output: &[u8]) -> Result<(), TileError> {
         let ow = tile.input.w * scale;
-        let (x0, y0) = ((tile.input.x * scale) as usize, (tile.input.y * scale) as usize);
+        // A tile above the band would change rows already taken out.
+        let y0 = (tile.input.y * scale).checked_sub(self.top).ok_or(TileError::TooLarge)? as usize;
+        let x0 = (tile.input.x * scale) as usize;
         let c = self.channels;
         for (dy, &wyv) in wy.iter().enumerate() {
             if wyv == 0.0 {
@@ -384,10 +392,33 @@ impl Blend {
         Ok(())
     }
 
+    /// Takes the first `rows` rows held out, blended, and moves the band down by them: the rows after them stay, and
+    /// as many empty ones follow. No tile added later may reach the rows taken.
+    pub fn take_rows(&mut self, rows: u32) -> Result<Vec<u8>, TileError> {
+        let pixels = buffer_len(self.width, rows, 1)?;
+        if pixels > self.weight.len() {
+            return Err(TileError::TooLarge);
+        }
+        let values = pixels * self.channels;
+        let out = self.blended(pixels);
+        let (kept_values, kept_pixels) = (self.sum.len() - values, self.weight.len() - pixels);
+        self.sum.copy_within(values.., 0);
+        self.weight.copy_within(pixels.., 0);
+        self.sum[kept_values..].fill(0.0);
+        self.weight[kept_pixels..].fill(0.0);
+        self.top += rows;
+        Ok(out)
+    }
+
     /// The blended result, `width × height × channels` bytes.
     pub fn finish(self) -> Vec<u8> {
+        self.blended(self.weight.len())
+    }
+
+    /// The first `pixels` pixels held, blended.
+    fn blended(&self, pixels: usize) -> Vec<u8> {
         let c = self.channels;
-        let mut out = vec![0u8; self.sum.len()];
+        let mut out = vec![0u8; pixels * c];
         for ((o, s), w) in out.chunks_exact_mut(c).zip(self.sum.chunks_exact(c)).zip(&self.weight) {
             for (o, s) in o.iter_mut().zip(s) {
                 *o = if *w > 0.0 { (s / w).round().clamp(0.0, 255.0) as u8 } else { 0 };

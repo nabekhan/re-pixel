@@ -6,7 +6,8 @@
 //!    tests — one at a time, with progress after each and a cancel check while it runs.
 //! 3. The kept parts are placed at the model's scale; the model's output is then resampled to the size asked for
 //!    when that differs (Lanczos, from craft-develop), and alpha, which the model does not see, is enlarged from
-//!    the source and put back.
+//!    the source and put back. An output larger than a picture may be, on the way to a size that is allowed, is
+//!    resampled strip by strip as its tiles finish and never held whole.
 //!
 //! Faces can then be restored ([`restore_faces`]): found in the source, restored one by one by a face model, and put
 //! back into the enlargement.
@@ -31,6 +32,7 @@ mod colorize;
 mod dust;
 mod faces;
 mod sharpen;
+mod strips;
 mod tint;
 
 pub use colorize::colorize;
@@ -45,6 +47,7 @@ pub use repixel_inference::TilePoll;
 use repixel_inference::{Inference, TileJob, UpscaleModel, UpscaleStatus};
 use repixel_tiling::TileError;
 pub use repixel_tiling::Windows;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use thiserror::Error;
@@ -386,12 +389,12 @@ impl TileRunner for ModelTiles {
 
     /// The fine-detail model draws detail of its own: it takes a picture as it is unless a shrink is asked for.
     fn shrinks_to_real_detail(&self) -> bool {
-        self.model != UpscaleModel::FineDetail
+        !self.model.is_fine_detail()
     }
 
     /// The fine-detail model does, up to tens of levels on a plain, blurred background.
     fn tints_tiles(&self) -> bool {
-        self.model == UpscaleModel::FineDetail
+        self.model.is_fine_detail()
     }
 
     fn start(&self, rgb: Vec<u8>, w: u32, h: u32) -> Result<Box<dyn RunningTile>, String> {
@@ -539,12 +542,63 @@ pub fn upscale(
     progress: &mut dyn FnMut(u32, u32),
 ) -> Result<Enhanced, EnhanceError> {
     let model = runner.ready().map_err(EnhanceError::NotReady)?;
+    // A request the source cannot take is refused before any model work.
+    let Run { plan, detail: k, passes: Passes { sizes, plans } } = plan_run(runner, picture, request, detail)?;
     let (w, h) = (picture.dimensions.width(), picture.dimensions.height());
-    let expected = repixel_tiling::buffer_len(w, h, 4)?;
-    if picture.rgba.len() != expected {
+    let (tw, th) = (plan.target.width(), plan.target.height());
+    let scale = plan.native.get();
+    let at = AtScale { runner, scale };
+    let runner: &dyn TileRunner = &at;
+    let total = u32::try_from(plans.iter().map(|p| p.tiles.len()).sum::<usize>()).map_err(|_| EnhanceError::Invalid("too many tiles".to_owned()))?;
+    let mut counter = Counter { done: 0, total, report: progress };
+    (counter.report)(0, total);
+    let mut current: Vec<u8> = picture.rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let mut size = (w, h);
+    // What each pass's output is resampled to: the next pass's input, and the size asked for after the last.
+    let next = sizes.iter().copied().skip(1).chain([(tw, th)]);
+    for ((&(pw, ph), pass_plan), to) in sizes.iter().zip(&plans).zip(next) {
+        if size != (pw, ph) {
+            current = resample(&current, 3, (size.0 as usize, size.1 as usize), (pw as usize, ph as usize), Filter::Lanczos3);
+        }
+        let pass = Pass { rgb: &current, size: (pw, ph), plan: pass_plan };
+        (current, size) = if strips::oversized((pw, ph), scale) {
+            (strips::run_pass(runner, pass, to, &mut counter, cancel)?, to)
+        } else {
+            (run_pass(runner, pass, &mut counter, cancel)?, (pw * scale, ph * scale))
+        };
+    }
+    let rgb = if size == (tw, th) { current } else { resample(&current, 3, (size.0 as usize, size.1 as usize), (tw as usize, th as usize), Filter::Lanczos3) };
+    let alpha = translucent(picture.rgba).then(|| {
+        let source: Vec<u8> = picture.rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+        resample(&source, 1, (w as usize, h as usize), (tw as usize, th as usize), Filter::Mitchell)
+    });
+    let rgba = match alpha {
+        Some(alpha) => rgb.as_chunks::<3>().0.iter().zip(&alpha).flat_map(|(p, a)| [p[0], p[1], p[2], *a]).collect(),
+        None => rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+    };
+    let passes = u32::try_from(sizes.len()).unwrap_or(u32::MAX);
+    Ok(Enhanced { dimensions: plan.target, rgba, plan, model, tiles: total, detail: k, passes })
+}
+
+/// Refuses what [`upscale`] would refuse before its first tile: a size that is not allowed, or one that needs more
+/// memory than this computer has. For a caller with other work to do on the picture first.
+pub fn check(runner: &dyn TileRunner, picture: Picture<'_>, request: ScaleRequest, detail: SourceDetail) -> Result<(), EnhanceError> {
+    plan_run(runner, picture, request, detail).map(drop)
+}
+
+/// How [`upscale`] makes a picture, worked out before its first tile.
+struct Run {
+    plan: ScalePlan,
+    /// How many times the picture is shrunk to its real detail first.
+    detail: u32,
+    passes: Passes,
+}
+
+fn plan_run(runner: &dyn TileRunner, picture: Picture<'_>, request: ScaleRequest, detail: SourceDetail) -> Result<Run, EnhanceError> {
+    let (w, h) = (picture.dimensions.width(), picture.dimensions.height());
+    if picture.rgba.len() != repixel_tiling::buffer_len(w, h, 4)? {
         return Err(EnhanceError::Invalid(format!("{} bytes of pixels for a {} picture", picture.rgba.len(), picture.dimensions)));
     }
-    // A request the source cannot take is refused before any model work.
     let target = request.target_for(picture.dimensions)?;
     detail.validate()?;
     if runner.scales().iter().any(|s| !(1..=8).contains(s)) {
@@ -556,36 +610,27 @@ pub fn upscale(
         SourceDetail::Shrink { factor } => factor,
     };
     let start = (w.div_ceil(k).max(1), h.div_ceil(k).max(1));
-    let (tw, th) = (target.width(), target.height());
-    let at = AtScale { runner, scale: pick_scale(&runner.scales(), start, (tw, th)) };
-    let runner: &dyn TileRunner = &at;
-    let scale = runner.scale();
-    let Passes { sizes, plans } = plan_passes(runner, start, (tw, th))?;
-    let total = u32::try_from(plans.iter().map(|p| p.tiles.len()).sum::<usize>()).map_err(|_| EnhanceError::Invalid("too many tiles".to_owned()))?;
-    let mut counter = Counter { done: 0, total, report: progress };
-    (counter.report)(0, total);
-    let mut current: Vec<u8> = picture.rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-    let mut size = (w, h);
-    for (&(pw, ph), plan) in sizes.iter().zip(&plans) {
-        if size != (pw, ph) {
-            current = resample(&current, 3, (size.0 as usize, size.1 as usize), (pw as usize, ph as usize), Filter::Lanczos3);
-        }
-        current = run_pass(runner, Pass { rgb: &current, size: (pw, ph), plan }, &mut counter, cancel)?;
-        size = (pw * scale, ph * scale);
+    let to = (target.width(), target.height());
+    let at = AtScale { runner, scale: pick_scale(&runner.scales(), start, to) };
+    let plan = ScalePlan::new(picture.dimensions, request, NativeScale::new(at.scale)?)?;
+    let passes = plan_passes(&at, start, to)?;
+    if let Some(strips) = strips::memory(&at, &passes, to) {
+        // The source is held throughout, and at the end the result twice, without and with its alpha.
+        let need = picture.dimensions.pixels() * 4 + strips.max(target.pixels() * 7);
+        fits(need, repixel_inference::computer_memory(), target)?;
     }
-    let native = NativeScale::new(scale)?;
-    let plan = ScalePlan::new(picture.dimensions, request, native)?;
-    let rgb = if size == (tw, th) { current } else { resample(&current, 3, (size.0 as usize, size.1 as usize), (tw as usize, th as usize), Filter::Lanczos3) };
-    let alpha = translucent(picture.rgba).then(|| {
-        let source: Vec<u8> = picture.rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
-        resample(&source, 1, (w as usize, h as usize), (tw as usize, th as usize), Filter::Mitchell)
-    });
-    let rgba = match alpha {
-        Some(alpha) => rgb.as_chunks::<3>().0.iter().zip(&alpha).flat_map(|(p, a)| [p[0], p[1], p[2], *a]).collect(),
-        None => rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-    };
-    let passes = u32::try_from(sizes.len()).unwrap_or(u32::MAX);
-    Ok(Enhanced { dimensions: target, rgba, plan, model, tiles: total, detail: k, passes })
+    Ok(Run { plan, detail: k, passes })
+}
+
+/// Refuses a run that holds at least `need` bytes on a computer with less memory; an unknown memory refuses nothing.
+fn fits(need: u64, memory: Option<u64>, target: Dimensions) -> Result<(), EnhanceError> {
+    let gb = |bytes: u64| bytes as f64 / f64::from(1u32 << 30);
+    match memory {
+        Some(memory) if memory < need => {
+            Err(EnhanceError::Invalid(format!("making {target} needs at least {:.1} GB of memory, and this computer has {:.1} GB", gb(need), gb(memory))))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Each pass's input size and how it is cut, from `start` to `target` with `runner` at its one scale.
@@ -646,7 +691,8 @@ fn workload_at(runner: &dyn TileRunner, source: Dimensions, request: ScaleReques
 
 /// The input size of each model pass: the first at the picture's real detail size, more while one more full pass
 /// would still fall short of the target, the last shrunk so its output just reaches the target. A picture whose
-/// first pass reaches the target runs once, then is resampled to it.
+/// first pass reaches the target runs once, then is resampled to it. Every one is within the [`Dimensions`] limits when
+/// `start` and `target` are, since it is held whole.
 fn passes(start: (u32, u32), target: (u32, u32), scale: u32) -> Vec<(u32, u32)> {
     let mut sizes = vec![start];
     let mut current = start;
@@ -656,7 +702,14 @@ fn passes(start: (u32, u32), target: (u32, u32), scale: u32) -> Vec<(u32, u32)> 
     while (current.0 * scale < target.0 || current.1 * scale < target.1) && sizes.len() < MAX_PASSES {
         let out = (current.0 * scale, current.1 * scale);
         let reaches = out.0.saturating_mul(scale) >= target.0 && out.1.saturating_mul(scale) >= target.1;
-        let next = if reaches { (target.0.div_ceil(scale).min(out.0), target.1.div_ceil(scale).min(out.1)) } else { out };
+        let next = if reaches {
+            (target.0.div_ceil(scale).min(out.0), target.1.div_ceil(scale).min(out.1))
+        } else if Dimensions::new(out.0, out.1).is_ok() {
+            out
+        } else {
+            // Far along one edge and short on the other: the first is brought back to the target.
+            (out.0.min(target.0), out.1.min(target.1))
+        };
         sizes.push(next);
         current = next;
     }
@@ -749,43 +802,60 @@ struct Counter<'a> {
     report: &'a mut dyn FnMut(u32, u32),
 }
 
+impl Counter<'_> {
+    /// One more tile is done.
+    fn tile(&mut self) {
+        self.done += 1;
+        (self.report)(self.done, self.total);
+    }
+}
+
+/// A pass's pixels, padded as its plan says.
+fn padded<'a>(pass: &Pass<'a>) -> Result<Cow<'a, [u8]>, EnhanceError> {
+    let ((sw, sh), (w, h)) = (pass.size, pass.plan.padded);
+    if (w, h) == (sw, sh) {
+        return Ok(Cow::Borrowed(pass.rgb));
+    }
+    Ok(Cow::Owned(repixel_tiling::pad_edges(pass.rgb, sw, sh, 3, w, h)?.0))
+}
+
+/// The model's output for one tile of the `w × h` picture `rgb`, at the model's scale.
+fn run_tile(runner: &dyn TileRunner, rgb: &[u8], (w, h): (u32, u32), tile: &repixel_tiling::Tile, cancel: &AtomicBool) -> Result<Vec<u8>, EnhanceError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(EnhanceError::Cancelled);
+    }
+    let scale = runner.scale();
+    let input = repixel_tiling::extract(rgb, w, h, 3, tile.input)?;
+    let tones = runner.tints_tiles().then(|| tint::Tones::of(&input, tile.input.w, tile.input.h, scale));
+    let job = runner.start(input, tile.input.w, tile.input.h).map_err(EnhanceError::Model)?;
+    let (mut out, ow, oh) = finish(job, cancel)?;
+    if tile_scale(tile.input.w, tile.input.h, ow, oh)? != scale {
+        return Err(EnhanceError::Model(format!("the model said {scale}× and gave {}×", ow / tile.input.w.max(1))));
+    }
+    if let Some(tones) = tones {
+        tones.restore(&mut out)?;
+    }
+    Ok(out)
+}
+
 /// One model pass, tile by tile; returns the output at the model's scale.
 fn run_pass(runner: &dyn TileRunner, pass: Pass<'_>, counter: &mut Counter<'_>, cancel: &AtomicBool) -> Result<Vec<u8>, EnhanceError> {
     let (sw, sh) = pass.size;
     let (w, h) = pass.plan.padded;
-    let padded;
-    let rgb = if (w, h) == (sw, sh) {
-        pass.rgb
-    } else {
-        padded = repixel_tiling::pad_edges(pass.rgb, sw, sh, 3, w, h)?.0;
-        &padded
-    };
+    let rgb = padded(&pass)?;
     let scale = runner.scale();
     let windowed = runner.windows().is_some();
     let (rw, rh) = (w.checked_mul(scale).ok_or(TileError::TooLarge)?, h.checked_mul(scale).ok_or(TileError::TooLarge)?);
     let mut blend = if windowed || runner.blends() { Some(repixel_tiling::Blend::new(rw, rh, 3)?) } else { None };
     let mut result = if blend.is_none() { vec![0u8; repixel_tiling::buffer_len(rw, rh, 3)?] } else { Vec::new() };
     for tile in &pass.plan.tiles {
-        if cancel.load(Ordering::Acquire) {
-            return Err(EnhanceError::Cancelled);
-        }
-        let input = repixel_tiling::extract(rgb, w, h, 3, tile.input)?;
-        let tones = runner.tints_tiles().then(|| tint::Tones::of(&input, tile.input.w, tile.input.h, scale));
-        let job = runner.start(input, tile.input.w, tile.input.h).map_err(EnhanceError::Model)?;
-        let (mut out, ow, oh) = finish(job, cancel)?;
-        if tile_scale(tile.input.w, tile.input.h, ow, oh)? != scale {
-            return Err(EnhanceError::Model(format!("the model said {scale}× and gave {}×", ow / tile.input.w.max(1))));
-        }
-        if let Some(tones) = tones {
-            tones.restore(&mut out)?;
-        }
+        let out = run_tile(runner, &rgb, (w, h), tile, cancel)?;
         match blend.as_mut() {
             Some(blend) if windowed => blend.add_hann(tile, scale, (w, h), &out)?,
             Some(blend) => blend.add(tile, scale, runner.context(), (w, h), &out)?,
             None => repixel_tiling::place(&mut result, w, h, 3, scale, tile, &out)?,
         }
-        counter.done += 1;
-        (counter.report)(counter.done, counter.total);
+        counter.tile();
     }
     let out = blend.map_or(result, repixel_tiling::Blend::finish);
     if (w, h) == (sw, sh) {
@@ -905,6 +975,11 @@ mod tests {
         assert_eq!(passes((100, 80), (800, 640), 4), vec![(100, 80), (200, 160)], "8×: the second pass starts from a shrunk first output");
         assert_eq!(passes((156, 156), (624, 624), 4), vec![(156, 156)], "restored at its own size: one pass");
         assert!(passes((10, 10), (100_000, 100_000), 4).len() <= MAX_PASSES);
+        // A pass's input is held whole, so it stays within the limits, however much the shape changes.
+        for (start, target) in [((17_000, 10), (9_000, 900)), ((65_535, 1_000), (100, 65_535)), ((1, 65_535), (65_535, 15_000))] {
+            let sizes = passes(start, target, 4);
+            assert!(sizes.iter().all(|&(w, h)| Dimensions::new(w, h).is_ok()), "{start:?} to {target:?}: {sizes:?}");
+        }
     }
 
     #[test]

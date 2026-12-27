@@ -16,6 +16,12 @@ integer arithmetic only so that another language draws the same pixels.
   - Weights: Kandinsky ImageSR 2.0 at revision `44f95143faaac940723baba66e82ad01e8f0cba7`, checked by SHA-256.
   - Precision: the transformer in BF16 (as the baked model requires), the VAE in f32, on the graphics card (PyTorch's
     MPS) of a MacBook Air M4.
+- `light-x4-c4.png`, `light-x2-c4.png`, `light-x1-c4.png`, `light-x4-c8.png`: the same crops of the same scene for the light
+  version.
+  - Code: kandinsky-image-sr at commit `f8119222e1` (MIT), its path for Flash (`run_flash` in `fast.py`), with the decoded tile taken
+    before the colour correction that path applies last, since RePixel applies its own.
+  - Weights: Kandinsky ImageSR 2.0 Flash at revision `18fa6a871d88c80bc02c92cfe36e8d8eaf98bff6`, checked by SHA-256.
+  - Precision: the transformer in BF16, the VAE in f32, on the graphics card (PyTorch 2.16's MPS) of an Apple M5 Pro.
 - `klein-dust.png`: the 256 × 256 crop at (128, 128) of the 768-px tile that the dust model's own pipeline gives for the
   scene at 768 px, in 2 steps.
   - Code: Diffusers 0.43.0's `Flux2KleinPipeline` (Apache-2.0) with PyTorch 2.16.0, given the runner's starting noise and

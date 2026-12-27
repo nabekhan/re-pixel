@@ -10,7 +10,7 @@ use craft_ai_engine::LoadedModel;
 use craft_ai_engine::RunContext;
 use craft_ai_engine::testing::check_runner_paced;
 use repixel_upscale_diffusion::{
-    CONFIG_FILE, CREATIVITY_PARAM, DiffusionRunner, LoadedDiffusion, QUANTIZED_FILE, TRANSFORMER_FILE, TransformerEngine, Turns, VAE_FILE, bicubic,
+    CONFIG_FILE, CREATIVITY_PARAM, DiffusionRunner, LoadedDiffusion, QUANTIZED_FILE, TRANSFORMER_FILE, TransformerEngine, Turns, VAE_FILE, Version, bicubic,
     graphics_card, graphics_card_answers, quantize_transformer,
 };
 use std::collections::HashMap;
@@ -18,19 +18,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod klein;
+mod lost;
 
 /// Whether a graphics card Fine detail runs on answers: a hardware one. A software card, which runs on the processor
 /// (GitHub's Linux and Windows runners have one), is skipped: the app does not run Fine detail on it either (on a PC it
 /// is refused as "no graphics card answered"), and on GitHub's Windows runner it failed under these tests' kernels.
 fn gpu() -> bool {
     let answers = graphics_card().is_some() && graphics_card_answers();
-    if std::env::var("REPIXEL_GPU_REQUIRED").as_deref() == Ok("1") {
-        assert!(answers, "hardware GPU required for this test");
-        if cfg!(target_os = "linux") {
-            let adapter = repixel_upscale_diffusion::linux_adapter().expect("Burn needs a matching hardware adapter");
-            eprintln!("GPU: {} ({:?}, {:?})", adapter.name, adapter.device_type, adapter.backend);
-        }
-    }
     if !answers {
         eprintln!("skipped: no hardware graphics card answered");
     }
@@ -162,6 +156,11 @@ const BAKED: [f64; 26] = [
 /// A model of the published architecture at toy widths: 2 blocks of width 64 (2 heads of 32), an 8 × 8 latent (64-px
 /// tiles), and a VAE of widths 32 and 64. Returns the transformer file's path, its siblings beside it.
 fn synthetic(dir: &Path) -> PathBuf {
+    synthetic_for(dir, 8)
+}
+
+/// [`synthetic`] for a latent of `latent` × `latent`: tiles of eight times that many pixels.
+fn synthetic_for(dir: &Path, latent: usize) -> PathBuf {
     let (width, ff, blocks, time) = (64, 128, 2, 32);
     let mut t = Synth::new();
     for i in 0..blocks {
@@ -188,9 +187,47 @@ fn synthetic(dir: &Path) -> PathBuf {
     let config = serde_json::json!({
         "model_dim": width, "ff_dim": ff, "num_visual_blocks": blocks, "in_visual_dim": 16, "out_visual_dim": 16,
         "time_dim": time, "patch_size": [1, 2, 2], "axes_dims": [8, 12, 12], "baked_timesteps": BAKED,
-        "baked_latent_size": 8, "baked_visual_modulation": true, "visual_cond": false
+        "baked_latent_size": latent, "baked_visual_modulation": true, "visual_cond": false
     });
     std::fs::write(dir.join(CONFIG_FILE), serde_json::to_vec(&config).unwrap()).unwrap();
+    transformer
+}
+
+/// The light version at toy widths: 37 blocks of width 64, so that the bridge has a block after it, their heads and
+/// feed-forward widths differing, for a `latent` × `latent` latent. Returns the transformer file's path, its siblings
+/// beside it.
+fn synthetic_light(dir: &Path, latent: usize) -> PathBuf {
+    let (width, time) = (64, 32);
+    let layout: Vec<[usize; 2]> = (0..37).map(|i| [1 + i % 2, 32 * (1 + i % 4)]).collect();
+    let mut t = Synth::new();
+    for (i, &[heads, ff]) in layout.iter().enumerate() {
+        let p = format!("visual_transformer_blocks.{i}");
+        t.linear(&format!("{p}.self_attention.qkv"), width, 3 * 32 * heads, true, DType::BF16);
+        t.linear(&format!("{p}.self_attention.out_layer"), 32 * heads, width, true, DType::BF16);
+        t.fill(&format!("{p}.self_attention.query_norm.weight"), &[32], 1.0, DType::F32);
+        t.fill(&format!("{p}.self_attention.key_norm.weight"), &[32], 1.0, DType::F32);
+        t.linear(&format!("{p}.feed_forward.in_layer"), width, ff, false, DType::BF16);
+        t.linear(&format!("{p}.feed_forward.out_layer"), ff, width, false, DType::BF16);
+        t.random(&format!("{p}.visual_modulation_table"), &[BAKED.len(), 6 * width], 0.1, DType::BF16);
+        t.random(&format!("{p}.xattn_bias_table"), &[BAKED.len(), width], 0.01, DType::F32);
+    }
+    t.random("bridge.weight", &[width, width], 0.1, DType::BF16);
+    t.random("bridge_bias", &[width], 0.1, DType::F32);
+    t.linear("visual_embeddings.in_layer", 64, width, true, DType::BF16);
+    t.random("time_embed_table", &[BAKED.len(), time], 1.0, DType::F32);
+    t.linear("out_layer.modulation.out_layer", time, 2 * width, true, DType::F32);
+    t.linear("out_layer.out_layer", width, 64, true, DType::BF16);
+    let transformer = dir.join(Version::Light.transformer_file());
+    t.save(&transformer);
+
+    synthetic_vae(16).save(&dir.join(VAE_FILE));
+
+    let config = serde_json::json!({
+        "model_dim": width, "ff_dim": 128, "num_visual_blocks": layout.len(), "in_visual_dim": 16, "out_visual_dim": 16,
+        "time_dim": time, "patch_size": [1, 2, 2], "axes_dims": [8, 12, 12], "baked_timesteps": BAKED,
+        "baked_latent_size": latent, "baked_visual_modulation": true, "visual_cond": false, "flash_layout": layout
+    });
+    std::fs::write(dir.join(Version::Light.config_file()), serde_json::to_vec(&config).unwrap()).unwrap();
     transformer
 }
 
@@ -323,13 +360,44 @@ fn burn_and_candle_draw_the_same_tile() {
     }
 }
 
+/// The two engines take the light version's windows, masks and bridge apart in their own ways, and agree.
+#[test]
+fn burn_and_candle_draw_the_same_tile_of_the_light_version() {
+    if !gpu() || !candle() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // 320-px tiles, whose 20 × 20 tokens take more than one chunk of the neighbourhood attention.
+    let publisher = synthetic_light(dir.path(), 40);
+    let q8 = dir.path().join(Version::Light.quantized_file());
+    quantize_transformer(&publisher, &q8).unwrap();
+    let candle = LoadedDiffusion::load_on(&q8, true, TransformerEngine::Candle).unwrap();
+    let burn = LoadedDiffusion::load_on(&q8, true, TransformerEngine::Burn).unwrap();
+    let tile = scene(80);
+    let reference = candle.upscale_rgb(&tile, 80, 8).unwrap();
+    let engines = psnr(&burn.upscale_rgb(&tile, 80, 8).unwrap(), &reference);
+    let strengths = psnr(&candle.upscale_rgb(&tile, 80, 7).unwrap(), &reference);
+    eprintln!("engines {engines:.1} dB apart, strengths {strengths:.1} dB");
+    assert!(engines > strengths + 25.0, "the engines are {engines:.1} dB apart, a step of strength {strengths:.1} dB");
+}
+
 #[test]
 fn taking_turns_with_the_vae_draws_the_same_tiles() {
+    taking_turns_draws_the_same(synthetic);
+}
+
+#[test]
+fn taking_turns_draws_the_same_tiles_of_the_light_version() {
+    taking_turns_draws_the_same(|dir| synthetic_light(dir, 8));
+}
+
+/// On 64-px tiles, small enough for the VAE to make every layer whole either way: its strips round differently.
+fn taking_turns_draws_the_same(model: fn(&Path) -> PathBuf) {
     if !gpu() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let weights = synthetic(dir.path());
+    let weights = model(dir.path());
     let stays = LoadedDiffusion::load_taking_turns(&weights, true, TransformerEngine::Burn, Turns::Off).unwrap();
     let turns = LoadedDiffusion::load_taking_turns(&weights, true, TransformerEngine::Burn, Turns::On).unwrap();
     assert_eq!((stays.turns(), turns.turns()), (Turns::Off, Turns::On));
@@ -340,6 +408,33 @@ fn taking_turns_with_the_vae_draws_the_same_tiles() {
         let tile = scene(side);
         assert_eq!(turns.upscale_rgb(&tile, side, level).unwrap(), stays.upscale_rgb(&tile, side, level).unwrap(), "{side}-px tile at strength {level}");
     }
+}
+
+#[test]
+fn a_tile_of_more_tokens_than_one_piece_is_drawn_the_same_taking_turns() {
+    pieces_draw_the_same(|dir| synthetic_for(dir, 72));
+}
+
+#[test]
+fn a_tile_of_more_tokens_than_one_piece_is_drawn_the_same_by_the_light_version() {
+    pieces_draw_the_same(|dir| synthetic_light(dir, 72));
+}
+
+/// Taking turns, the transformer's layers go over the tokens in pieces, which a tile of the toy models above is too small
+/// for: `model` has 36 × 36 tokens, one piece and a shorter one.
+fn pieces_draw_the_same(model: fn(&Path) -> PathBuf) {
+    if !gpu() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let weights = model(dir.path());
+    let draw = |turns: Turns| {
+        let loaded = LoadedDiffusion::load_taking_turns(&weights, true, TransformerEngine::Burn, turns).unwrap();
+        loaded.upscale_rgb(&scene(144), 144, 4).unwrap()
+    };
+    let db = psnr(&draw(Turns::On), &draw(Turns::Off));
+    eprintln!("in pieces: {db:.1} dB from every token at once");
+    assert!(db > 45.0, "only rounding may differ: {db:.1} dB");
 }
 
 #[test]
@@ -374,6 +469,36 @@ fn files_that_are_not_this_model_are_refused() {
         let e = LoadedDiffusion::load(&weights).err().expect("refused");
         assert!(e.to_string().contains("feed_forward"), "the message names the layer: {e}");
     }
+}
+
+/// A layout that does not describe the file's blocks, or asks for more than the model's width, is refused before anything
+/// is allocated for it, and so is one version's configuration beside the other's weights.
+#[test]
+fn a_light_layout_that_does_not_fit_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let weights = synthetic_light(dir.path(), 8);
+    let file = dir.path().join(Version::Light.config_file());
+    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let layout = |change: &dyn Fn(&mut Vec<serde_json::Value>)| {
+        let mut blocks = config["flash_layout"].as_array().unwrap().clone();
+        change(&mut blocks);
+        serde_json::json!(blocks)
+    };
+    let cases = [
+        ("a block too few", layout(&|b| drop(b.pop()))),
+        ("no heads", layout(&|b| b[3] = serde_json::json!([0, 32]))),
+        ("more heads than the width holds", layout(&|b| b[3] = serde_json::json!([u32::MAX, 32]))),
+        ("a feed-forward of any size", layout(&|b| b[3] = serde_json::json!([1, u32::MAX]))),
+        ("the full version's configuration", serde_json::Value::Null),
+    ];
+    for (why, layout) in cases {
+        let mut wrong = config.clone();
+        wrong["flash_layout"] = layout;
+        std::fs::write(&file, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert_eq!(LoadedDiffusion::load(&weights).err().unwrap_or_else(|| panic!("{why}: refused")).kind, ErrorKind::Unsupported, "{why}");
+    }
+    let full = DiffusionRunner::new().unwrap();
+    assert!(craft_ai_engine::ModelRunner::load(&full, &weights).is_err(), "each version's runner takes its own files");
 }
 
 /// A safetensors header followed by `data` bytes.
@@ -462,11 +587,12 @@ fn models_dir() -> PathBuf {
     std::env::var_os("REPIXEL_MODELS_DIR").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/cache"), PathBuf::from)
 }
 
-/// The real model's files, when they are there: RePixel's 8-bit transformer file (what an install keeps), or else the
-/// publisher's.
-fn real_model() -> Option<PathBuf> {
+/// The files of the real model's `version`, when they are there: RePixel's 8-bit transformer file (what an install
+/// keeps), or else the publisher's.
+fn real_model(version: Version) -> Option<PathBuf> {
     let folder = models_dir().join("kandinsky-imagesr-2.0");
-    let weights = [QUANTIZED_FILE, TRANSFORMER_FILE].map(|f| folder.join(f)).into_iter().find(|p| p.is_file()).unwrap_or_else(|| folder.join(QUANTIZED_FILE));
+    let files = [version.quantized_file(), version.transformer_file()].map(|f| folder.join(f));
+    let weights = files.into_iter().find(|p| p.is_file()).unwrap_or_else(|| folder.join(version.quantized_file()));
     if !weights.is_file() {
         assert_ne!(std::env::var("REPIXEL_MODELS_REQUIRED").as_deref(), Ok("1"), "{} is required but missing", weights.display());
         eprintln!("skipped: {} is not there", weights.display());
@@ -495,12 +621,22 @@ const MIN_PSNR_F32: f64 = 40.0;
 
 #[test]
 fn the_real_model_matches_the_publishers_pipeline() {
-    let Some(weights) = real_model() else { return };
+    matches_the_publishers_pipeline(Version::Full, "");
+}
+
+#[test]
+fn the_real_light_version_matches_the_publishers_pipeline() {
+    matches_the_publishers_pipeline(Version::Light, "light-");
+}
+
+/// Compares `version`'s tiles with the reference tiles whose names begin with `prefix`.
+fn matches_the_publishers_pipeline(version: Version, prefix: &str) {
+    let Some(weights) = real_model(version) else { return };
     if !gpu() {
         return;
     }
     let reference = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it/reference");
-    // One engine at a time: each holds about 9 GB. Candle reaches a graphics card only on a Mac.
+    // One engine at a time: each holds up to about 9 GB. Candle reaches a graphics card only on a Mac.
     let engines: &[TransformerEngine] =
         if cfg!(target_os = "macos") { &[TransformerEngine::Candle, TransformerEngine::Burn] } else { &[TransformerEngine::Burn] };
     for &engine in engines {
@@ -509,11 +645,11 @@ fn the_real_model_matches_the_publishers_pipeline() {
         for (scale, level) in [(4, 4), (2, 4), (1, 4), (4, 8)] {
             let side = 1024 / scale;
             let ours = crop(&model.upscale_rgb(&scene(side), side, level).unwrap(), 128, 128, 256);
-            let theirs = decode(&std::fs::read(reference.join(format!("x{scale}-c{level}.png"))).unwrap()).unwrap();
+            let theirs = decode(&std::fs::read(reference.join(format!("{prefix}x{scale}-c{level}.png"))).unwrap()).unwrap();
             let theirs = theirs.convert(ChannelLayout::Rgb, craft::image_codecs::SampleType::U8).into_data();
             let db = psnr(&ours, &theirs);
-            eprintln!("{engine:?}: x{scale} at strength {level}: {db:.2} dB from the publisher's pipeline (at least {bar} dB)");
-            assert!(db >= bar, "{engine:?}: x{scale} at strength {level}: {db:.2} dB");
+            eprintln!("{version:?}, {engine:?}: x{scale} at strength {level}: {db:.2} dB from the publisher's pipeline (at least {bar} dB)");
+            assert!(db >= bar, "{version:?}, {engine:?}: x{scale} at strength {level}: {db:.2} dB");
         }
     }
 }

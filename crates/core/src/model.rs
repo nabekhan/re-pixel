@@ -29,12 +29,15 @@ pub enum UpscaleModel {
     /// of its own. It can add features the picture never had. Chosen through
     /// commands and the command line; the panel offers it once its interface is built.
     FineDetail,
+    /// Kandinsky ImageSR 2.0 Flash: the fine-detail model's light version, by the same publisher, with half the weights. It
+    /// needs less of a PC's memory (8 GB) and draws about as well, a little weaker on small faces and small print at 4×. A
+    /// very blurry photo stays soft at strength 4, so its strength starts at 6 ([`FineDetailVersion::usual_creativity`]).
+    /// Not offered on its own: "Fine detail" runs it when [`FineDetailVersion::Light`] is chosen.
+    FineDetailLight,
 }
 
 /// The strongest level of [`UpscaleModel::FineDetail`]'s strength.
 pub const MAX_CREATIVITY: u8 = 8;
-/// Its level when none is chosen: the publisher's default.
-pub const DEFAULT_CREATIVITY: u8 = 4;
 
 /// Which model "Photo" runs: a choice in Preferences, for the whole app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -45,6 +48,43 @@ pub enum PhotoVersion {
     Detailed,
     /// Real-ESRGAN x4plus: about twice as fast, softer.
     Faster,
+}
+
+/// Which model "Fine detail" runs: chosen beside its download, for the whole app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FineDetailVersion {
+    /// Kandinsky ImageSR 2.0: the most detail. Recommended where the computer has the memory for it.
+    #[default]
+    Full,
+    /// Kandinsky ImageSR 2.0 Flash: for computers with less memory.
+    Light,
+}
+
+impl FineDetailVersion {
+    pub const ALL: [FineDetailVersion; 2] = [FineDetailVersion::Full, FineDetailVersion::Light];
+
+    /// The model it is.
+    pub fn model(self) -> UpscaleModel {
+        match self {
+            FineDetailVersion::Full => UpscaleModel::FineDetail,
+            FineDetailVersion::Light => UpscaleModel::FineDetailLight,
+        }
+    }
+
+    /// The strength it runs at when none is chosen: the publisher's default for the full version, and more for the light
+    /// one, which leaves a very blurry photo soft at that (docs/progress/2026-12-26-fine-detail-light.md).
+    pub fn usual_creativity(self) -> u8 {
+        match self {
+            FineDetailVersion::Full => 4,
+            FineDetailVersion::Light => 6,
+        }
+    }
+
+    /// The version `model` is; `None` for a model that is not Fine detail's.
+    pub fn of(model: UpscaleModel) -> Option<FineDetailVersion> {
+        FineDetailVersion::ALL.into_iter().find(|v| v.model() == model)
+    }
 }
 
 impl UpscaleModel {
@@ -62,11 +102,12 @@ impl UpscaleModel {
             UpscaleModel::Text => "Text",
             UpscaleModel::PhotoFast => "Photo (faster)",
             UpscaleModel::FineDetail => "Fine detail",
+            UpscaleModel::FineDetailLight => "Fine detail (light)",
         }
     }
 
     /// Every model RePixel can run: the ones offered and the versions behind them.
-    pub const EVERY: [UpscaleModel; 7] = [
+    pub const EVERY: [UpscaleModel; 8] = [
         UpscaleModel::General,
         UpscaleModel::Photo,
         UpscaleModel::WebPhoto,
@@ -74,20 +115,28 @@ impl UpscaleModel {
         UpscaleModel::Text,
         UpscaleModel::PhotoFast,
         UpscaleModel::FineDetail,
+        UpscaleModel::FineDetailLight,
     ];
 
-    /// The model that runs for this choice under `photo`: "Photo" is the faster version when that is chosen.
-    pub fn resolve(self, photo: PhotoVersion) -> UpscaleModel {
-        match (self, photo) {
-            (UpscaleModel::Photo, PhotoVersion::Faster) => UpscaleModel::PhotoFast,
-            (model, _) => model,
+    /// The model that runs for this choice: "Photo" and "Fine detail" are the version chosen of each.
+    pub fn resolve(self, photo: PhotoVersion, fine_detail: FineDetailVersion) -> UpscaleModel {
+        match self {
+            UpscaleModel::Photo if photo == PhotoVersion::Faster => UpscaleModel::PhotoFast,
+            UpscaleModel::FineDetail => fine_detail.model(),
+            model => model,
         }
     }
 
-    /// The choice offered that this model answers for: "Photo" for its faster version.
+    /// Whether this is the fine-detail model, in either version.
+    pub fn is_fine_detail(self) -> bool {
+        FineDetailVersion::of(self).is_some()
+    }
+
+    /// The choice offered that this model answers for: "Photo" for its faster version, "Fine detail" for its light one.
     pub fn offered(self) -> UpscaleModel {
         match self {
             UpscaleModel::PhotoFast => UpscaleModel::Photo,
+            UpscaleModel::FineDetailLight => UpscaleModel::FineDetail,
             model => model,
         }
     }

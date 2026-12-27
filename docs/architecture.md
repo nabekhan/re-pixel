@@ -77,6 +77,9 @@ their images.
    progress per tile. The engine runs the whole pipeline on its background worker, one job at a time.
 5. **Reconstruct and post-process** (L3): place the kept parts at the model's scale, resample to the target
    (Lanczos, craft-develop) when it differs, enlarge alpha from the source (Mitchell) and put it back.
+   The `Dimensions` limits hold for the source and the result, not for what the model makes in between: a pass whose
+   output is over them is never held whole, each strip of finished tiles is resampled and dropped (`strips.rs`). Such a
+   run is refused before its first tile when it needs more memory than the computer has.
 5b. **Faces** (L1/L3, when on): find faces in the source, cut each out as a 512 × 512 square, restore it as one client
    job, enlarge it with the upscaler when the result shows it much larger, and put it back with a soft edge
    ([model-support.md](model-support.md#faces)).

@@ -5,7 +5,7 @@
 //! is the shared client's downloader. RePixel ships no model.
 
 use crate::feature::{
-    FACE_FILE, FINE_DETAIL_Q8_BYTES, art_feature, dust_feature, face_feature, fine_detail_feature, fine_detail_q8_file, photo_fast_feature, photo_feature,
+    FACE_FILE, art_feature, dust_feature, face_feature, fine_detail_feature, fine_detail_files, fine_detail_q8_file, photo_fast_feature, photo_feature,
     repair_feature, text_feature, upscale_feature, web_photo_feature,
 };
 use crate::room::Large;
@@ -13,7 +13,7 @@ use crate::{Inference, InferenceError, WEIGHTS_FOLDER, chosen, reach};
 use craft_ai_client::{ModelDownloadConfig, ModelDownloader, SetupPhase};
 use craft_ai_core::{AiError, ErrorKind};
 use craft_ai_features::ModelFile;
-use repixel_core::{DownloadProblem, DownloadReason, UpscaleModel, WantedFile};
+use repixel_core::{DownloadProblem, DownloadReason, FineDetailVersion, UpscaleModel, WantedFile};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -121,7 +121,8 @@ pub(crate) fn files(what: Downloadable) -> Result<Vec<ModelFile>, InferenceError
         Downloadable::Upscaler(UpscaleModel::Art) => art_feature(),
         Downloadable::Upscaler(UpscaleModel::Text) => text_feature(),
         // Its transformer, configuration and VAE; the transformer is then converted to RePixel's 8-bit file.
-        Downloadable::Upscaler(UpscaleModel::FineDetail) => fine_detail_feature(),
+        Downloadable::Upscaler(UpscaleModel::FineDetail) => fine_detail_feature(FineDetailVersion::Full),
+        Downloadable::Upscaler(UpscaleModel::FineDetailLight) => fine_detail_feature(FineDetailVersion::Light),
         Downloadable::Faces => face_feature(),
         Downloadable::Repair => repair_feature(),
         Downloadable::Dust => dust_feature(),
@@ -163,10 +164,10 @@ fn room_in(what: Downloadable, models: Option<&Path>, home: Option<&Path>) -> Re
     let there =
         |file: &ModelFile| models.is_some_and(|m| std::fs::metadata(m.join(&file.folder).join(&file.filename)).is_ok_and(|f| f.len() == file.size_bytes));
     // Fine detail's transformer is converted as well as fetched, unless it was before.
-    let converts = large == Large::FineDetail;
-    let converted = converts && there(&fine_detail_q8_file());
-    let fetched = |f: &&ModelFile| !(converted && f.filename == repixel_upscale_diffusion::TRANSFORMER_FILE) && !there(f);
-    let writes = files(what)?.iter().filter(fetched).map(|f| f.size_bytes).sum::<u64>() + if converts && !converted { FINE_DETAIL_Q8_BYTES } else { 0 };
+    let q8 = fine_detail_version(what).map(fine_detail_q8_file);
+    let converted = q8.as_ref().is_some_and(there);
+    let fetched = |f: &&ModelFile| !(converted && is_the_original(what, f)) && !there(f);
+    let writes = files(what)?.iter().filter(fetched).map(|f| f.size_bytes).sum::<u64>() + q8.filter(|_| !converted).map_or(0, |f| f.size_bytes);
     let free = models.and_then(crate::room::free_disk);
     let mut room = large.room(&crate::room::Computer::this_one(home), free, writes);
     room.folder = models.map(Path::to_path_buf);
@@ -176,10 +177,23 @@ fn room_in(what: Downloadable, models: Option<&Path>, home: Option<&Path>) -> Re
 /// The rules `what` must meet on this computer, for a model that has any.
 fn large(what: Downloadable) -> Option<Large> {
     match what {
-        Downloadable::Upscaler(UpscaleModel::FineDetail) => Some(Large::FineDetail),
+        Downloadable::Upscaler(model) => Large::of(model),
         Downloadable::Dust => Some(Large::Dust),
-        Downloadable::Upscaler(_) | Downloadable::Faces | Downloadable::Repair => None,
+        Downloadable::Faces | Downloadable::Repair => None,
     }
+}
+
+/// The version of Fine detail `what` downloads, if it does.
+fn fine_detail_version(what: Downloadable) -> Option<FineDetailVersion> {
+    match what {
+        Downloadable::Upscaler(model) => FineDetailVersion::of(model),
+        _ => None,
+    }
+}
+
+/// Whether `file` is the publisher's transformer that installing `what` converts, and then neither needs nor keeps.
+fn is_the_original(what: Downloadable, file: &ModelFile) -> bool {
+    fine_detail_version(what).is_some_and(|v| file.filename == fine_detail_files(v).transformer_file())
 }
 
 /// The upscale model whose download fetches the file at `path` as its main file (the same size and SHA-256), if any.
@@ -257,13 +271,13 @@ impl Inference {
     /// Accepts, at the person's own risk, installing and running the large models on this PC's graphics card
     /// although how much memory it has of its own could not be read ([`crate::UnreadCard`]). It is recorded beside the
     /// model's files for this card by name, so another card is asked about again. Refused where there is nothing to
-    /// accept: on shared memory, where no card answered, and where the card's memory was read (too little is refused
+    /// accept: on a Mac or Linux, where no card answered, and where the card's memory was read (too little is refused
     /// outright).
     pub fn accept_unread_card(&self) -> Result<(), InferenceError> {
         let computer = crate::room::Computer::this_one(Some(&self.default_models));
         let Some(name) = computer.unread_card() else {
             let why = match &computer.card {
-                _ if !computer.system.dedicated() => "it is asked only for dedicated graphics memory".to_owned(),
+                _ if computer.system != crate::room::System::Windows => "it is asked only on a Windows PC".to_owned(),
                 Some(crate::Card { name, .. }) => format!("how much memory {name} has of its own was read"),
                 None => "no graphics card answered".to_owned(),
             };
@@ -273,11 +287,10 @@ impl Inference {
             .map_err(|e| InferenceError::Install(format!("the acceptance could not be recorded: {}", e.kind())))
     }
 
-    /// Whether `what` is the fine-detail model and RePixel's 8-bit file is already in place and correct in the models
+    /// Whether `what` is a version of the fine-detail model and RePixel's 8-bit file is already in place and correct in the models
     /// folder `models`.
     fn fine_detail_converted(what: Downloadable, models: &Path) -> bool {
-        let q8 = fine_detail_q8_file();
-        what == Downloadable::Upscaler(UpscaleModel::FineDetail) && check(&models.join(&q8.folder).join(&q8.filename), &q8).is_ok()
+        fine_detail_version(what).map(fine_detail_q8_file).is_some_and(|q8| check(&models.join(&q8.folder).join(&q8.filename), &q8).is_ok())
     }
 
     /// Downloads `what`'s files from their publishers into the models folder, checks each against its size and
@@ -322,9 +335,9 @@ impl Inference {
         if let Some(refusal) = room_in(what, Some(&models), Some(&self.default_models))?.and_then(|room| room.refusal) {
             return Err(InferenceError::Install(refusal));
         }
-        // Fine detail: once RePixel's 8-bit file is in place the 7.9 GB original is not needed (nor kept) again.
+        // Fine detail: once RePixel's 8-bit file is in place the publisher's original is not needed (nor kept) again.
         let converted = Inference::fine_detail_converted(what, &models);
-        let skip = |file: &ModelFile| converted && file.filename == repixel_upscale_diffusion::TRANSFORMER_FILE;
+        let skip = |file: &ModelFile| converted && is_the_original(what, file);
         let total: u64 = files.iter().filter(|f| !skip(f)).map(|f| f.size_bytes).sum();
         let mut before = 0u64;
         let mut first = None;
@@ -379,7 +392,9 @@ impl Inference {
                 self.install_faces_in(&face, &models).map(|i| Downloaded { model: i.model, bound: i.bound })
             }
             // Refused before anything is fetched on a computer with too little memory or disk (above).
-            Downloadable::Upscaler(UpscaleModel::FineDetail) => self.install_fine_detail_in(&first, true, &models),
+            Downloadable::Upscaler(model) if model.is_fine_detail() => {
+                self.install_fine_detail_in(FineDetailVersion::of(model).unwrap_or_default(), &first, true, &models)
+            }
             Downloadable::Upscaler(_) => self.install_upscaler_in(&first, &models).map(|i| Downloaded { model: i.model, bound: i.bound }),
             Downloadable::Repair => self.install_repair_in(&first, &models),
             Downloadable::Dust => self.install_dust_in(&models.join(WEIGHTS_FOLDER)),

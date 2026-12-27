@@ -37,4 +37,6 @@ craft = { workspace = true, features = ["image-codecs"] }
 craft-ai-core = { workspace = true }
 craft-ai-engine = { workspace = true }
 candle-core = { version = "=0.11.1", default-features = false }
+# Burn's GPU layer, at the version Burn takes: a test loses the card through it.
+cubecl-wgpu = { version = "=0.11.4", default-features = false }
 serde_json = { workspace = true }

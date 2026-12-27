@@ -1,6 +1,8 @@
 //! The session state the engine owns.
 
-use repixel_core::{ComparisonMode, Dimensions, EnhanceSettings, ImageId, JobId, JobState, Orientation, PhotoVersion, Region, Straighten};
+use repixel_core::{
+    ComparisonMode, Dimensions, EnhanceSettings, FineDetailVersion, ImageId, JobId, JobState, Orientation, PhotoVersion, Region, Straighten, UpscaleModel,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -217,11 +219,19 @@ pub struct State {
     pub comparison: ComparisonMode,
     /// Which model "Photo" runs, for every image: chosen in Preferences (`models.set_photo_version`).
     pub photo_version: PhotoVersion,
+    /// Which model "Fine detail" runs, for every image: at start the one installed, or the one for this computer's memory; then
+    /// the one installed last or chosen (`models.set_fine_detail_version`).
+    pub fine_detail_version: FineDetailVersion,
     /// Every job of the session, oldest first.
     pub jobs: Vec<JobEntry>,
 }
 
 impl State {
+    /// The model that runs for `choice` now: "Photo" and "Fine detail" are the version chosen of each.
+    pub fn runs(&self, choice: UpscaleModel) -> UpscaleModel {
+        choice.resolve(self.photo_version, self.fine_detail_version)
+    }
+
     /// The image with this id.
     pub fn image(&self, id: ImageId) -> Option<&ImageEntry> {
         self.images.iter().find(|i| i.id == id)

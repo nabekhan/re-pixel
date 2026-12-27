@@ -3,6 +3,7 @@
 
 use crate::commands::{AppCommands, CompareCommands, EnhanceCommands, FileCommands, PanelCommands};
 use crate::download_failed::{self, FailedDownload};
+use crate::fine_detail::Offered;
 use crate::loader::Loader;
 use crate::menus::Menus;
 use crate::panels;
@@ -44,7 +45,7 @@ use craft::window::Prefix;
 use craft::window::policy;
 use craft::window::restore::Store;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
-use repixel_core::{Colorize, ComparisonMode, DustRemoval, ScaleRequest, UpscaleModel};
+use repixel_core::{Colorize, ComparisonMode, DustRemoval, FineDetailVersion, ScaleRequest, UpscaleModel};
 use repixel_engine::{Availability, Command, DownloadModel, Engine, EngineError, Event, JobKind, Outcome, Services, UnreadCard};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -137,6 +138,8 @@ pub struct RePixelApp {
     colorize_after: bool,
     /// What each model's download fetches, in bytes, as the engine reported it at start.
     download_bytes: Vec<(DownloadModel, u64)>,
+    /// Whether this computer has the memory for both versions of Fine detail, so there is one to choose.
+    fine_detail_choice: bool,
     /// When a long enhancement's progress was last announced, so it is announced every so often, not every tile.
     progress_said: Option<Instant>,
 }
@@ -146,16 +149,23 @@ const ANNOUNCE_LONGER_THAN: f32 = 30.0;
 /// The least time between two progress announcements, in seconds.
 const ANNOUNCE_EVERY: f32 = 20.0;
 
-/// A download window: the model, its files' terms and what installing it needs as the engine reports them, whether
-/// the person accepted the terms and, on a PC whose graphics card's memory cannot be read, whether they accepted that
-/// risk.
-pub(crate) struct DownloadWindow {
+/// A model a download window offers: its files' terms and what installing it needs, as the engine reports them.
+struct Offer {
     model: DownloadModel,
     files: Vec<repixel_engine::FileTerms>,
     bytes: u64,
     needs: Option<repixel_engine::Needs>,
     /// What the model is, shown under the title and on the Model details tab.
     facts: repixel_engine::ModelFacts,
+}
+
+/// A download window: what it offers, whether the person accepted the terms and, on a PC whose graphics card's memory
+/// cannot be read, whether they accepted that risk.
+pub(crate) struct DownloadWindow {
+    /// One model, or both versions of Fine detail.
+    offers: Vec<Offer>,
+    /// Which of `offers` is shown, and downloaded.
+    shown: usize,
     /// Whether General is installed and only its denoise weights are fetched.
     denoise_only: bool,
     /// Whether the Model details tab is the one shown (the overview otherwise).
@@ -232,17 +242,16 @@ impl RePixelApp {
             downloads_after: Vec::new(),
             colorize_after: false,
             download_bytes: Vec::new(),
+            fine_detail_choice: true,
             progress_said: None,
         };
-        app.download_bytes = UpscaleModel::EVERY
-            .map(DownloadModel::upscaler)
-            .into_iter()
-            .chain([DownloadModel::Compression, DownloadModel::Dust, DownloadModel::Faces])
-            .filter_map(|m| match app.engine.execute(Command::ModelsTerms { model: m }) {
-                Ok(Outcome::Terms { bytes, .. }) => Some((m, bytes)),
-                _ => None,
-            })
-            .collect();
+        let others = [DownloadModel::Compression, DownloadModel::Dust, DownloadModel::Faces];
+        for model in UpscaleModel::EVERY.map(DownloadModel::upscaler).into_iter().chain(others) {
+            if let Ok(Outcome::Terms { bytes, needs, .. }) = app.engine.execute(Command::ModelsTerms { model }) {
+                app.download_bytes.push((model, bytes));
+                app.fine_detail_choice &= model.fine_detail_version().is_none() || !needs.is_some_and(|n| n.short_of_memory);
+            }
+        }
         app.apply_settings(true);
         app
     }
@@ -290,6 +299,10 @@ impl RePixelApp {
         let prefs = self.settings.get().clone();
         self.env.mode = prefs.mode();
         self.dispatch(Command::ModelsSetPhotoVersion { version: prefs.photo_version() });
+        // Only while it is installed: otherwise the engine's own choice for this computer stands.
+        if let Some(version) = prefs.fine_detail_version().filter(|v| matches!(self.availability(v.model()), Availability::Ready { .. })) {
+            self.dispatch(Command::ModelsSetFineDetailVersion { version });
+        }
         if start {
             self.dispatch(Command::EnhanceSetScale { request: ScaleRequest::Factor { factor: prefs.default_scale() } });
         }
@@ -313,7 +326,18 @@ impl RePixelApp {
     /// Whether AI upscaling can run, as the engine last reported (at start and after an install).
     pub fn upscale(&self) -> &Availability {
         let state = self.engine.state();
-        self.availability(state.current().model.resolve(state.photo_version))
+        self.availability(state.runs(state.current().model))
+    }
+
+    /// Whether Fine detail has another version to change to on this computer.
+    pub(crate) fn fine_detail_choice(&self) -> bool {
+        self.fine_detail_choice
+    }
+
+    /// Makes Fine detail run `version`, now and in later sessions.
+    fn use_fine_detail_version(&mut self, version: FineDetailVersion) {
+        self.dispatch(Command::ModelsSetFineDetailVersion { version });
+        let _ = self.settings.update(|p| p.enhancement.set_fine_detail_version(version));
     }
 
     /// Whether `model` can run, as the engine last reported.
@@ -378,21 +402,32 @@ impl RePixelApp {
     }
 
     /// Opens `model`'s download window: what the model is, what is fetched and on what terms. The download starts when
-    /// the person confirms it there.
+    /// the person confirms it there. Fine detail's window offers both its versions, `model` first shown.
     pub(crate) fn open_download(&mut self, model: DownloadModel) {
-        match self.engine_query(Command::ModelsTerms { model }) {
-            Ok(Outcome::Terms { mut files, mut bytes, needs, facts }) => {
-                let denoise_only = model == DownloadModel::General && matches!(self.models.get(&UpscaleModel::General), Some(Availability::Ready { .. }));
-                if denoise_only && files.len() > 1 {
-                    // The model's own file comes first.
-                    bytes -= files.remove(0).bytes;
+        let models = match model.fine_detail_version() {
+            Some(_) => FineDetailVersion::ALL.map(|v| DownloadModel::upscaler(v.model())).to_vec(),
+            None => vec![model],
+        };
+        let denoise_only = model == DownloadModel::General && matches!(self.models.get(&UpscaleModel::General), Some(Availability::Ready { .. }));
+        let mut offers = Vec::new();
+        for model in models {
+            match self.engine_query(Command::ModelsTerms { model }) {
+                Ok(Outcome::Terms { mut files, mut bytes, needs, facts }) => {
+                    if denoise_only && files.len() > 1 {
+                        // The model's own file comes first.
+                        bytes -= files.remove(0).bytes;
+                    }
+                    offers.push(Offer { model, files, bytes, needs, facts });
                 }
-                self.download_window =
-                    Some(DownloadWindow { model, files, bytes, needs, facts, denoise_only, details: false, accepted: false, risk_accepted: false });
+                Ok(_) => {}
+                Err(e) => {
+                    self.last_error = Some(e);
+                    return;
+                }
             }
-            Ok(_) => {}
-            Err(e) => self.last_error = Some(e),
         }
+        let shown = offers.iter().position(|o| o.model == model).unwrap_or(0);
+        self.download_window = Some(DownloadWindow { offers, shown, denoise_only, details: false, accepted: false, risk_accepted: false });
     }
 
     /// Starts `model`'s download (`accepted`: its terms were accepted in the window; `risk`: the risk of a graphics
@@ -488,8 +523,11 @@ impl RePixelApp {
                                 Some(DownloadModel::Text) => {
                                     let _ = self.engine.execute(Command::EnhanceSetModel { model: UpscaleModel::Text });
                                 }
-                                Some(DownloadModel::FineDetail) => {
+                                Some(model @ (DownloadModel::FineDetail | DownloadModel::FineDetailLight)) => {
                                     let _ = self.engine.execute(Command::EnhanceSetModel { model: UpscaleModel::FineDetail });
+                                    if let Some(version) = model.fine_detail_version() {
+                                        let _ = self.settings.update(|p| p.enhancement.set_fine_detail_version(version));
+                                    }
                                 }
                                 Some(DownloadModel::Compression) => {
                                     // Downloaded to be used: the selected image's repair starts at half strength.
@@ -1000,20 +1038,30 @@ impl RePixelApp {
         self.viewport.hold_original(hold);
     }
 
-    /// The download window. A line says what the model does, and the model's name, maker, size and precision follow
-    /// it. Two tabs then split the rest. Overview: a checklist of what the download fetches and,
+    /// The download window. A line says what the model does; Fine detail's two versions are chosen between under it
+    /// ([`crate::fine_detail`]). The model's name, maker, size and precision follow. Two tabs then split the rest. Overview: a checklist of what the download fetches and,
     /// for the fine-detail model, what installing it needs of this computer (each row's tag says what this computer
     /// has, in words and its tone) and how long it takes; one notice says why it cannot be installed here, with the
     /// fix RePixel offers for a full disk (another models folder, in Preferences). Model details: what the model is.
     /// Each file's terms are folded away unless they must be accepted. Download stays off until the terms are accepted
     /// and while this computer cannot take the model; where the only thing missing is that the graphics card's memory
     /// cannot be read, a box accepts that risk and turns Download on (a card known to be too small has no such box).
+    /// For a version of Fine detail that is installed the button uses it instead, and what it would need is left out.
     fn show_download_window(&mut self, ui: &mut Ui) {
         use craft::ui::sections::{DialogRole, FooterButton, Section};
         let tr = self.tr.clone();
+        let is_ready = |model: UpscaleModel| matches!(self.models.get(&model), Some(Availability::Ready { .. }));
+        let installed = FineDetailVersion::ALL.map(|v| (v, is_ready(v.model())));
+        let in_use = self.engine.state().fine_detail_version;
         let Some(window) = self.download_window.as_mut() else { return };
-        let model = window.model;
+        let Some(offer) = window.offers.get(window.shown) else { return };
+        let model = offer.model;
+        let version = model.fine_detail_version();
+        let is_installed = |version: FineDetailVersion| installed.iter().any(|(v, ready)| *v == version && *ready);
+        let installed_version = version.filter(|v| is_installed(*v));
         let title = match model {
+            DownloadModel::FineDetail | DownloadModel::FineDetailLight if installed.iter().any(|(_, ready)| *ready) => tr.t("Fine Detail Version"),
+            DownloadModel::FineDetail | DownloadModel::FineDetailLight => format!("{} {}", tr.t("Download"), tr.t(UpscaleModel::FineDetail.label())),
             DownloadModel::Faces => tr.t("Download Face Model"),
             DownloadModel::Dust => tr.t("Download Dust and Color Model"),
             DownloadModel::Compression => tr.t("Download Compression Repair Model"),
@@ -1021,10 +1069,10 @@ impl RePixelApp {
             // The model's name in the panel, in our own words; the facts and files below credit its publisher.
             _ => format!("{} {}", tr.t("Download"), tr.t(panel_name(model))),
         };
-        let must_accept = window.files.iter().any(|f| f.accept_required);
-        let refusal = window.needs.as_ref().and_then(|n| n.refusal.clone());
-        let card_memory = window.needs.as_ref().and_then(|n| n.card_memory);
-        let may_accept = window.needs.as_ref().is_some_and(|n| n.unread_card == Some(UnreadCard::MayAccept));
+        let must_accept = offer.files.iter().any(|f| f.accept_required);
+        let refusal = offer.needs.as_ref().and_then(|n| n.refusal.clone());
+        let card_memory = offer.needs.as_ref().and_then(|n| n.card_memory);
+        let may_accept = offer.needs.as_ref().is_some_and(|n| n.unread_card == Some(UnreadCard::MayAccept));
         let risk = may_accept && window.risk_accepted;
         let ready = (window.accepted || !must_accept) && (refusal.is_none() || risk);
         let why_not = match refusal.clone() {
@@ -1032,16 +1080,28 @@ impl RePixelApp {
             Some(refusal) => refusal,
             None => tr.t("Accept the terms first"),
         };
-        let buttons = [
-            FooterButton::new(tr.t("Download"), DialogRole::Accept).enabled(ready).disabled_reason(why_not),
-            FooterButton::new(tr.t("Cancel"), DialogRole::Cancel),
-        ];
+        let accept = match installed_version {
+            Some(version) => {
+                FooterButton::new(tr.t("Use This Version"), DialogRole::Accept).enabled(version != in_use).disabled_reason(tr.t("This version is in use"))
+            }
+            None => FooterButton::new(tr.t("Download"), DialogRole::Accept).enabled(ready).disabled_reason(why_not),
+        };
+        let buttons = [accept, FooterButton::new(tr.t("Cancel"), DialogRole::Cancel)];
+        let mut other_version = None;
         let mut open = true;
         let mut choose_folder = false;
         let out = craft::ui::dialog::Dialog::new(title).opened(Bind::bound(&mut open)).buttons(buttons).show(ui, |ui, _| {
             let summary = if window.denoise_only { "Lets you choose how much noise the General model removes." } else { model_summary(model) };
             let _ = Text::new(tr.t(summary)).shade(Shade::Muted).show(ui);
-            identity_row(ui, &tr, &window.facts);
+            if let Some(version) = version {
+                let offered: Vec<Offered<'_>> = window
+                    .offers
+                    .iter()
+                    .filter_map(|o| o.model.fine_detail_version().map(|version| Offered { version, needs: o.needs.as_ref(), installed: is_installed(version) }))
+                    .collect();
+                other_version = crate::fine_detail::choice(ui, &tr, version, &offered);
+            }
+            identity_row(ui, &tr, &offer.facts);
             let tabs = [Entry::new("overview", tr.t("Overview")), Entry::new("model", tr.t("Model details"))];
             let shown = if window.details { "model" } else { "overview" };
             if let Some(picked) =
@@ -1050,10 +1110,12 @@ impl RePixelApp {
                 window.details = picked == "model";
             }
             if window.details {
-                model_details(ui, &tr, &window.facts, &window.files);
+                model_details(ui, &tr, &offer.facts, &offer.files);
+            } else if installed_version.is_some() {
+                let _ = Text::new(tr.t("This version is installed.")).show(ui);
             } else {
-                overview(ui, &tr, window.bytes, &window.files, window.needs.as_ref());
-                if let Some(needs) = &window.needs {
+                overview(ui, &tr, offer);
+                if let Some(needs) = &offer.needs {
                     if let (true, Some(card_memory)) = (may_accept, card_memory) {
                         let card = needs.card.clone().unwrap_or_else(|| tr.t("This graphics card"));
                         let unread = format!("{} {card} {}", tr.t("RePixel cannot read how much memory"), tr.t("has of its own."));
@@ -1080,7 +1142,7 @@ impl RePixelApp {
             // The terms: folded away unless they must be accepted, then open beside the box that accepts them.
             let _ = Section::new(tr.t("Files and licences")).id_salt(("repixel-download-files", must_accept)).initially_open(must_accept).show(ui, |ui, _| {
                 let _ = Text::new(tr.t("RePixel downloads each file from its publisher and checks it before installing.")).shade(Shade::Muted).show(ui);
-                for file in &window.files {
+                for file in &offer.files {
                     ui.add_space(ui.spacing().item_spacing.y);
                     let _ = Text::new(file.file.clone()).role(TypeRole::BodyStrong).show(ui);
                     let _ = Text::new(format!("{} \u{b7} {} \u{b7} {}", file.licence, size_text(file.bytes), file.host)).shade(Shade::Muted).show(ui);
@@ -1096,12 +1158,17 @@ impl RePixelApp {
                 let _ = Checkbox::new(Bind::bound(&mut window.accepted)).label(tr.t("I accept these terms for my own use")).show(ui);
             }
         });
-        let download = out.picked == Some(0) && ready;
-        if out.closed.is_some() || !open || download || choose_folder {
+        if let Some(other) = other_version.and_then(|v| window.offers.iter().position(|o| o.model.fine_detail_version() == Some(v))) {
+            window.shown = other;
+        }
+        let accepted = out.picked == Some(0) && (ready || installed_version.is_some());
+        if out.closed.is_some() || !open || accepted || choose_folder {
             self.download_window = None;
         }
-        if download {
-            self.start_download(model, must_accept, risk);
+        match installed_version {
+            Some(version) if accepted => self.use_fine_detail_version(version),
+            None if accepted => self.start_download(model, must_accept, risk),
+            _ => {}
         }
         if choose_folder {
             self.open_preferences_on(crate::preferences::MODELS_PAGE);
@@ -1147,7 +1214,7 @@ impl RePixelApp {
 }
 
 /// Memory as it is sold, in whole gigabytes to the nearest: Windows shows a 16 GB PC a little less.
-fn whole_gb(bytes: u64) -> u64 {
+pub(crate) fn whole_gb(bytes: u64) -> u64 {
     bytes.saturating_add(512 << 20) >> 30
 }
 
@@ -1169,7 +1236,7 @@ fn model_summary(model: DownloadModel) -> &'static str {
         DownloadModel::Art => "Enlarges drawings, anime and cartoons.",
         DownloadModel::Text => "Enlarges screenshots, scans and graphics so text stays legible.",
         DownloadModel::Compression => "Removes JPEG blocks and ringing before enlarging.",
-        DownloadModel::FineDetail => "Draws new detail as it enlarges: the most detailed model, and the slowest.",
+        DownloadModel::FineDetail | DownloadModel::FineDetailLight => "Draws new detail as it enlarges: the most detailed model, and the slowest.",
         DownloadModel::Faces => "Restores faces after enlarging.",
         DownloadModel::Dust => {
             "Removes dust spots, hairs and scratches, as on scanned film, and redraws only those places. Also colorizes black and white pictures."
@@ -1247,7 +1314,8 @@ fn check_row(ui: &mut Ui, icon: &'static str, label: String, detail: Option<Stri
 /// The overview's checklist, in a box: what the download fetches, then for a large model the disk, the graphics card
 /// (a PC's), the memory and the speed. A figure this computer falls short of says so in words, with a cross and the
 /// failure tone, and only while the engine refuses the install; one that is enough has a tick and the success tone.
-fn overview(ui: &mut Ui, tr: &Tr, bytes: u64, files: &[repixel_engine::FileTerms], needs: Option<&repixel_engine::Needs>) {
+fn overview(ui: &mut Ui, tr: &Tr, offer: &Offer) {
+    let (bytes, files, needs) = (offer.bytes, &offer.files, offer.needs.as_ref());
     let this = match needs.and_then(|n| n.card_memory) {
         Some(_) => tr.t("This PC"),
         None if cfg!(target_os = "macos") => tr.t("This Mac"),
@@ -1303,7 +1371,12 @@ fn overview(ui: &mut Ui, tr: &Tr, bytes: u64, files: &[repixel_engine::FileTerms
         check_row(ui, icon, tr.t("Memory"), Some(tr.t("Needs {} GB").replace("{}", &wanted.to_string())), memory);
         if let Some(tile) = needs.seconds_per_tile {
             let speed = tr.t("About {} per 1024-pixel square").replace("{}", &crate::panels::duration_text(tr, tile));
-            let mut on = if cfg!(target_os = "macos") { tr.t("Measured on an Apple M4") } else { tr.t("Measured on an RTX 3070") };
+            let mut on = match (offer.model, cfg!(target_os = "macos")) {
+                (DownloadModel::FineDetailLight, true) => tr.t("Measured with the full version on an Apple M4"),
+                (DownloadModel::FineDetailLight, false) => tr.t("Measured with the full version on an RTX 3070"),
+                (_, true) => tr.t("Measured on an Apple M4"),
+                (_, false) => tr.t("Measured on an RTX 3070"),
+            };
             if let Some(setup) = needs.setup_seconds {
                 on.push_str(&tr.t("; the first run takes {} more").replace("{}", &crate::panels::duration_text(tr, setup)));
             }

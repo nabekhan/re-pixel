@@ -31,6 +31,8 @@ repixel-cli upscale --model photo dog.jpg                 # enlarge with it: the
 repixel-cli models download art                           # the art model (drawings, anime, cartoons)
 repixel-cli upscale --model art drawing.png               # enlarge with it
 repixel-cli models download fine-detail                   # the fine-detail model (8.1 GB fetched, 4.2 GB kept; a Mac with 16 GB)
+repixel-cli models download fine-detail-light             # its light version (4.2 GB fetched, 2.2 GB kept; a PC with 8 GB, a Mac with 16 GB)
+repixel-cli upscale --model fine-detail --fine-detail-version light photo.jpg   # run Fine detail with the light version
 repixel-cli models install-files general FILE FILE        # install a model from files downloaded in a browser (a failed download lists them)
 repixel-cli models folder                                 # where models download and install to, and models used from another folder
 repixel-cli models folder "/Volumes/Big/AI models"        # models go there from now on (shared with the other Craft apps)
@@ -73,7 +75,8 @@ Engine commands for enhancement settings:
   reaches the size asked for, chained beyond 4×); the slowest by far, about 40 s a 1024-px tile on an M4, on a Mac
   with 16 GB. Results report the native `scale` it ran at and, for it, the `creativity`;
 - `enhance.set_creativity` (`{"level":4}`, 0 to 8): how much new detail `fine_detail` draws, 0 closest to the picture
-  (for text and faces), 4 by default; other models ignore it;
+  (for text and faces). Until it is set, an image's `creativity` is `null` and each version runs at its own level: 4 for the
+  full one, 6 for the light one. Other models ignore it;
 - `enhance.estimate`: what enlarging the selected image would take: the model, its native `scale`, `passes` and
   `tiles`, and, where a tile's time is known, `seconds_per_tile` (`measured` in this session, or else a typical
   figure: the fine-detail model's on an M4), `setup_seconds` for preparing the model the first time it runs after
@@ -118,8 +121,8 @@ Engine commands for enhancement settings:
   reason) until the face model can run; results report `faces` (how many were restored);
 - `enhance.set_scale`.
 
-`repixel-cli upscale` takes the same as `--model general|photo|web-photo|art|text|fine-detail`, `--creativity 0-8` (4 by
-default), `--detail auto|full|2|3|4` (Auto by default), `--faces` and `--face-strength 0-100` (80 by default), `--dust off|first|only`, `--colorize off|first|only` and
+`repixel-cli upscale` takes the same as `--model general|photo|web-photo|art|text|fine-detail`, `--creativity 0-8` (by
+default 4 with the full version of Fine detail and 6 with the light one), `--fine-detail-version full|light` (the one installed by default), `--detail auto|full|2|3|4` (Auto by default), `--faces` and `--face-strength 0-100` (80 by default), `--dust off|first|only`, `--colorize off|first|only` and
 `--color-strength 0-100` (75 by default). Before each picture that `fine-detail` enlarges, or that is cleaned or colorized, it
 prints the estimate.
 
@@ -155,6 +158,12 @@ Engine commands for enhancement:
 - `models.set_photo_version` (`{"version":"detailed"}` or `"faster"`): which model Photo runs for every image, as
   Preferences' Photo model sets it; an image keeps Photo as its choice, and the version is fixed when an enhancement
   is queued;
+- `models.set_fine_detail_version` (`{"version":"full"}` or `"light"`): which model Fine detail runs for every image; an image
+  keeps Fine detail as its choice, and the version is fixed when an enhancement is queued. Installing a version chooses it.
+  At start it is the full one where it is installed and the computer has the memory for it, or else the light one where that
+  is installed; with neither, the one for the computer's memory. `models.terms` for `fine_detail` and `fine_detail_light` says
+  in `needs` whether it is that one (`recommended`) and whether the computer has too little memory for it
+  (`short_of_memory`);
 - `models.status` (`dust` is for removing dust and for colorizing): `{"models":{"general":…,"photo":…,"photo_fast":…,"web_photo":…,"art":…,"text":…},"faces":…,"denoise":true|false,"compression":…,"dust":…}`,
   each an availability (`"status":"ready"` with the model and devices, or `"unavailable"` with the reason);
 - `models.download` (the same models; the face model with `{"model":"faces","accept_terms":true}`):

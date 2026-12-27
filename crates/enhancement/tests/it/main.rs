@@ -478,6 +478,93 @@ fn a_model_with_several_scales_runs_the_smallest_that_reaches_the_size() {
     }
 }
 
+// ------------------------------------------------------------------------------------ outputs larger than the limits
+
+/// An RGB8 picture resampled whole.
+fn resized(rgb: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
+    use craft::develop::raster::Image as Plane;
+    use craft::develop::raster::resample::{Filter, resize};
+    let mut out = vec![0u8; (to.0 * to.1 * 3) as usize];
+    for c in 0..3 {
+        let plane = Plane { width: from.0 as usize, height: from.1 as usize, data: rgb.iter().skip(c).step_by(3).map(|&v| f32::from(v)).collect() };
+        for (pixel, v) in out.as_chunks_mut::<3>().0.iter_mut().zip(resize(&plane, to.0 as usize, to.1 as usize, Filter::Lanczos3).data) {
+            pixel[c] = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+/// Three models that see one pixel around each and tile in the three ways there are: side by side, blended, and in
+/// fixed windows of a model that sees each pixel alone.
+fn three_ways() -> [(&'static str, Fake); 3] {
+    [
+        ("side by side", Fake { draws: true, ..Fake::new(4, 4, 48) }),
+        ("blended", Fake { draws: true, blend: true, ..Fake::new(4, 4, 48) }),
+        ("windows", Fake { windows: Some(Windows::quarter_overlap(48)), ..Fake::new(0, 4, 48) }),
+    ]
+}
+
+/// What `fake` makes of the whole picture in one tile.
+fn whole(fake: &Fake, rgb: &[u8], (w, h): (u32, u32)) -> Vec<u8> {
+    if fake.draws { drawing_model(rgb, w, h, 4) } else { box_model(rgb, w, h, 0, 4) }
+}
+
+/// Enlarges a `w × h` picture to `request` in the three ways, 4× of it being more than a picture may have, and checks
+/// that each gives the picture a run held whole gives.
+fn check_over_the_limits((w, h): (u32, u32), request: ScaleRequest) {
+    let source = Dimensions::new(w, h).unwrap();
+    assert!(Dimensions::new(w * 4, h * 4).is_err());
+    for (name, fake) in three_ways() {
+        let px = rgba(w, h, |x, y| if x + y < 8_000 { 0 } else { 255 });
+        let planned = workload(&fake, source, request, SourceDetail::Full).unwrap();
+        let out = run(&fake, w, h, &px, request).unwrap();
+        assert_eq!(Ok(out.dimensions), request.target_for(source), "{name}");
+        assert_eq!(planned.tiles, out.tiles, "{name}: the estimate counts the tiles the run makes");
+        let expected = resized(&whole(&fake, &rgb_of(&px), (w, h)), (w * 4, h * 4), (out.dimensions.width(), out.dimensions.height()));
+        assert!(rgb_of(&out.rgba) == expected, "{name}: not the picture a run held whole gives");
+        assert!(out.rgba[3] < 16 && out.rgba.last().is_some_and(|a| *a > 240), "{name}: clear and solid parts stay so");
+    }
+}
+
+#[test]
+fn a_wide_picture_is_made_at_an_allowed_size_though_the_model_makes_more_than_the_limits() {
+    check_over_the_limits((17_000, 90), ScaleRequest::Factor { factor: 2.0 });
+}
+
+#[test]
+fn a_tall_picture_is_made_at_an_allowed_size_though_the_model_makes_more_than_the_limits() {
+    check_over_the_limits((60, 17_000), ScaleRequest::Factor { factor: 1.5 });
+}
+
+#[test]
+fn a_picture_changes_shape_though_the_model_makes_more_than_the_limits() {
+    // Narrower and four times taller than the source.
+    check_over_the_limits((17_000, 60), ScaleRequest::Exact { width: 9_000, height: 240 });
+}
+
+#[test]
+fn a_pass_over_the_limits_starts_the_next_one() {
+    // Six times taller and no wider: the first pass makes 68000 pixels across and goes straight to the second's input.
+    let (w, h) = (17_000, 20);
+    let between = (17_000 / 4, 120 / 4);
+    for (name, fake) in three_ways() {
+        let px = rgba(w, h, |_, _| 255);
+        let out = run(&fake, w, h, &px, ScaleRequest::Exact { width: 17_000, height: 120 }).unwrap();
+        assert_eq!(out.passes, 2, "{name}");
+        let first = resized(&whole(&fake, &rgb_of(&px), (w, h)), (w * 4, h * 4), between);
+        assert!(rgb_of(&out.rgba) == whole(&fake, &first, between), "{name}: not the picture passes held whole give");
+    }
+}
+
+#[test]
+fn a_size_that_needs_more_memory_than_the_computer_has_is_refused_before_any_tile() {
+    // Windows of twenty million pixels a side: more than an address space, so nothing can start filling it either.
+    let fake = Fake { windows: Some(Windows::quarter_overlap(20_000_000)), ..Fake::new(0, 4, 48) };
+    let refused = run(&fake, 17_000, 10, &rgba(17_000, 10, |_, _| 255), ScaleRequest::Factor { factor: 2.0 });
+    assert!(matches!(&refused, Err(EnhanceError::Invalid(why)) if why.contains("34000 × 20")), "names the size asked for: {:?}", refused.err());
+    assert_eq!(fake.started.load(Ordering::SeqCst), 0);
+}
+
 /// `fake` (a fixed-window model with scales 1, 2 and 4) on a picture four times larger than its detail, at 4×, with
 /// `detail`: what was planned before the run, and the run.
 fn plan_and_run(fake: &Fake, detail: SourceDetail) -> (repixel_enhancement::Workload, repixel_enhancement::Enhanced) {

@@ -8,6 +8,7 @@
 use crate::{UPSCALE_CAPABILITY, UPSCALE_ROLE};
 use craft_ai_core::{CapabilityId, InputRole};
 use craft_ai_features::{AppStatus, AppUse, Feature, Licence, LocalRecipe, ModelFile, NativeRoute, Source};
+use repixel_core::FineDetailVersion;
 use repixel_upscale_candle::{MODEL_ID, MODEL_LABEL};
 
 /// The publisher's checkpoint this route is converted from: Real-ESRGAN release v0.2.5.0.
@@ -414,100 +415,123 @@ pub const FINE_DETAIL_Q8_SHA256: &str = "563df6aec8b7e305f469a7bc57197b2e29cf0b5
 /// The model's name for people (the credit line).
 pub const FINE_DETAIL_LABEL: &str = repixel_upscale_diffusion::MODEL_LABEL;
 
-/// RePixel's 8-bit transformer file, as an install checks it (it is made, not downloaded).
-pub(crate) fn fine_detail_q8_file() -> ModelFile {
+/// Kandinsky ImageSR 2.0 Flash, the fine-detail model's light version, at the revision RePixel pins on Hugging Face, with its
+/// files' sizes and SHA-256 as above. Its VAE is the same file.
+pub const FINE_DETAIL_LIGHT_REVISION: &str = "18fa6a871d88c80bc02c92cfe36e8d8eaf98bff6";
+pub const FINE_DETAIL_LIGHT_TRANSFORMER_BYTES: u64 = 4_072_936_632;
+pub const FINE_DETAIL_LIGHT_TRANSFORMER_SHA256: &str = "c58b7ff67398e69290cf7a99c0eb0b2955d84a8af682067e45e2045579739b06";
+pub const FINE_DETAIL_LIGHT_CONFIG_BYTES: u64 = 2_346;
+pub const FINE_DETAIL_LIGHT_CONFIG_SHA256: &str = "4e42214c8fc8bf9e7f6a394a28148d3a375089e03c7c1810d1b72ee8713e1837";
+pub const FINE_DETAIL_LIGHT_Q8_BYTES: u64 = 2_199_016_160;
+pub const FINE_DETAIL_LIGHT_Q8_SHA256: &str = "2d1d0e8407c549010e8c6a05f368b16b449b64627c5ad0ad9f170d5b0d419a83";
+
+/// The files of the model that runs for a version of Fine detail.
+pub(crate) fn fine_detail_files(version: FineDetailVersion) -> repixel_upscale_diffusion::Version {
+    match version {
+        FineDetailVersion::Full => repixel_upscale_diffusion::Version::Full,
+        FineDetailVersion::Light => repixel_upscale_diffusion::Version::Light,
+    }
+}
+
+/// `version`'s 8-bit transformer file, as an install checks it (it is made, not downloaded).
+pub(crate) fn fine_detail_q8_file(version: FineDetailVersion) -> ModelFile {
+    let (size_bytes, sha256) = match version {
+        FineDetailVersion::Full => (FINE_DETAIL_Q8_BYTES, FINE_DETAIL_Q8_SHA256),
+        FineDetailVersion::Light => (FINE_DETAIL_LIGHT_Q8_BYTES, FINE_DETAIL_LIGHT_Q8_SHA256),
+    };
     ModelFile {
         folder: WEIGHTS_FOLDER.to_owned(),
-        filename: repixel_upscale_diffusion::QUANTIZED_FILE.to_owned(),
-        size_bytes: FINE_DETAIL_Q8_BYTES,
-        sha256: FINE_DETAIL_Q8_SHA256.to_owned(),
+        filename: fine_detail_files(version).quantized_file().to_owned(),
+        size_bytes,
+        sha256: sha256.to_owned(),
         source: Source::Url { url: String::new() },
         licence: Licence { name: "MIT".to_owned(), url: None, accept_required: false, note: None },
     }
 }
 
-/// One of the fine-detail model's files at the pinned revision.
-fn hugging_face_file(filename: &str, path: &str, size_bytes: u64, sha256: &str, licence: Licence) -> ModelFile {
-    ModelFile {
+/// The tool that runs `version` of Fine detail: capability `image.upscale`, one source tile in, run on the graphics card by
+/// Candle and Burn. Its three files come from the publisher when the person asks; the transformer is converted to RePixel's
+/// 8-bit file when it is installed, then deleted. Both versions run with the same VAE, whose one file they share.
+pub fn fine_detail_feature(version: FineDetailVersion) -> Result<Feature, String> {
+    let files = fine_detail_files(version);
+    let (page, revision) = match version {
+        FineDetailVersion::Full => ("https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0", FINE_DETAIL_REVISION),
+        FineDetailVersion::Light => ("https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash", FINE_DETAIL_LIGHT_REVISION),
+    };
+    let (transformer, config, kept) = match version {
+        FineDetailVersion::Full => {
+            ((FINE_DETAIL_TRANSFORMER_BYTES, FINE_DETAIL_TRANSFORMER_SHA256), (FINE_DETAIL_CONFIG_BYTES, FINE_DETAIL_CONFIG_SHA256), "4.2 GB")
+        }
+        FineDetailVersion::Light => (
+            (FINE_DETAIL_LIGHT_TRANSFORMER_BYTES, FINE_DETAIL_LIGHT_TRANSFORMER_SHA256),
+            (FINE_DETAIL_LIGHT_CONFIG_BYTES, FINE_DETAIL_LIGHT_CONFIG_SHA256),
+            "2.2 GB",
+        ),
+    };
+    let mit = |note: String| Licence { name: "MIT".to_owned(), url: Some(page.to_owned()), accept_required: false, note: Some(note) };
+    let file = |filename: &str, path: &str, (size_bytes, sha256): (u64, &str), licence: Licence| ModelFile {
         folder: WEIGHTS_FOLDER.to_owned(),
         filename: filename.to_owned(),
         size_bytes,
         sha256: sha256.to_owned(),
-        source: Source::Url { url: format!("https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0/resolve/{FINE_DETAIL_REVISION}/{path}") },
+        source: Source::Url { url: format!("{page}/resolve/{revision}/{path}") },
         licence,
-    }
-}
-
-fn large_requirements() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Needs a Mac with Apple silicon and at least 16 GB of memory."
-    } else if cfg!(target_os = "linux") {
-        "Needs a working Vulkan or OpenGL GPU and 15 GiB of reported system memory. Dedicated graphics cards need 4 GB of VRAM."
-    } else {
-        "Needs a graphics card with at least 4 GB of its own memory and a PC with at least 16 GB of memory."
-    }
-}
-
-/// The fine-detail tool: capability `image.upscale`, one source tile in, run on a Mac's graphics card by Candle and
-/// Burn. Its three files come from the publisher when the person asks; the transformer is converted to RePixel's
-/// 8-bit file when it is installed, then deleted.
-pub fn fine_detail_feature() -> Result<Feature, String> {
-    let mit = |note: &str| Licence {
-        name: "MIT".to_owned(),
-        url: Some("https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0".to_owned()),
-        accept_required: false,
-        note: Some(note.to_owned()),
     };
-    let transformer = hugging_face_file(
-        repixel_upscale_diffusion::TRANSFORMER_FILE,
-        "transformer/diffusion_pytorch_model.safetensors",
-        FINE_DETAIL_TRANSFORMER_BYTES,
-        FINE_DETAIL_TRANSFORMER_SHA256,
-        mit("By Kandinsky Lab; its training data is not described. Converted to 8 bits when it is installed (4.2 GB kept), then deleted."),
-    );
-    let config = hugging_face_file(
-        repixel_upscale_diffusion::CONFIG_FILE,
-        "transformer/config.json",
-        FINE_DETAIL_CONFIG_BYTES,
-        FINE_DETAIL_CONFIG_SHA256,
-        mit("The transformer's configuration."),
-    );
-    let vae = hugging_face_file(
-        repixel_upscale_diffusion::VAE_FILE,
-        "vae/diffusion_pytorch_model.safetensors",
-        FINE_DETAIL_VAE_BYTES,
-        FINE_DETAIL_VAE_SHA256,
-        Licence {
-            name: "Apache-2.0".to_owned(),
-            url: Some("https://huggingface.co/black-forest-labs/FLUX.1-schnell".to_owned()),
-            accept_required: false,
-            note: Some("FLUX.1-schnell's VAE, by Black Forest Labs, as Kandinsky Lab bundles it.".to_owned()),
-        },
-    );
+    let models = vec![
+        file(
+            files.transformer_file(),
+            "transformer/diffusion_pytorch_model.safetensors",
+            transformer,
+            mit(format!("By Kandinsky Lab; its training data is not described. Converted to 8 bits when it is installed ({kept} kept), then deleted.")),
+        ),
+        file(files.config_file(), "transformer/config.json", config, mit("The transformer's configuration.".to_owned())),
+        file(
+            repixel_upscale_diffusion::VAE_FILE,
+            "vae/diffusion_pytorch_model.safetensors",
+            (FINE_DETAIL_VAE_BYTES, FINE_DETAIL_VAE_SHA256),
+            Licence {
+                name: "Apache-2.0".to_owned(),
+                url: Some("https://huggingface.co/black-forest-labs/FLUX.1-schnell".to_owned()),
+                accept_required: false,
+                note: Some("FLUX.1-schnell's VAE, by Black Forest Labs, as Kandinsky Lab bundles it.".to_owned()),
+            },
+        ),
+    ];
+    let role = crate::fine_detail_role_id(version);
+    let (title, summary) = match version {
+        FineDetailVersion::Full => (
+            "Upscale with fine detail",
+            "Enlarges 1×, 2× or 4× with a generative model that draws plausible new detail: the most detail and the slowest. It can add \
+             features the picture never had.",
+        ),
+        FineDetailVersion::Light => (
+            "Upscale with fine detail (light)",
+            "Enlarges 1×, 2× or 4× with a lighter generative model that draws plausible new detail, for computers with less memory. It can add \
+             features the picture never had.",
+        ),
+    };
+    let needs = match version {
+        _ if cfg!(target_os = "macos") => "Needs a Mac with Apple silicon and at least 16 GB of memory.",
+        FineDetailVersion::Full => "Needs a graphics card with at least 4 GB of its own memory and a PC with at least 16 GB of memory.",
+        FineDetailVersion::Light => "Needs a graphics card with at least 4 GB of its own memory and a PC with at least 8 GB of memory.",
+    };
+    let needs = format!("{needs} The transformer is converted to 8 bits when it is installed.");
     Ok(Feature {
-        id: crate::FINE_DETAIL_ROLE.to_owned(),
-        title: "Upscale with fine detail".to_owned(),
-        summary: "Enlarges 1×, 2× or 4× with a generative model that draws plausible new detail: the most detail and the slowest. It can add \
-                  features the picture never had."
-            .to_owned(),
+        id: role.to_owned(),
+        title: title.to_owned(),
+        summary: summary.to_owned(),
         capability: CapabilityId::parse(UPSCALE_CAPABILITY).map_err(|e| e.to_string())?,
         inputs: vec![InputRole::Source],
-        uses: vec![AppUse { app: crate::APP_ID.to_owned(), tool: crate::FINE_DETAIL_ROLE.to_owned(), status: AppStatus::Shipped }],
+        uses: vec![AppUse { app: crate::APP_ID.to_owned(), tool: role.to_owned(), status: AppStatus::Shipped }],
         locals: vec![LocalRecipe {
-            label: FINE_DETAIL_LABEL.to_owned(),
+            label: files.label().to_owned(),
             usable: true,
             workflow: "kandinsky-imagesr".to_owned(),
             comfyui: false,
-            models: vec![transformer, config, vae],
+            models,
             packs: Vec::new(),
             min_vram_mb: None,
-            native: vec![route(
-                repixel_upscale_diffusion::ENGINE,
-                repixel_upscale_diffusion::MODEL_ID,
-                FINE_DETAIL_LABEL,
-                false,
-                &format!("{} The transformer is converted to 8 bits when it is installed.", large_requirements()),
-            )],
+            native: vec![route(repixel_upscale_diffusion::ENGINE, files.model_id(), files.label(), false, &needs)],
             components: Vec::new(),
         }],
         cloud: Vec::new(),
@@ -557,7 +581,11 @@ pub fn dust_feature() -> Result<Feature, String> {
         "black-forest-labs/FLUX.2-klein-4B",
         "The model's own VAE, by Black Forest Labs.",
     );
-    let needs = large_requirements();
+    let needs = if cfg!(target_os = "macos") {
+        "Needs a Mac with Apple silicon and at least 16 GB of memory."
+    } else {
+        "Needs a graphics card with at least 4 GB of its own memory and a PC with at least 16 GB of memory."
+    };
     let mut feature = upscale_tool(
         crate::DUST_ROLE,
         "Remove dust and scratches",

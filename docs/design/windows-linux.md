@@ -145,6 +145,12 @@ Candle on a Mac ([fine-detail-on-burn.md](fine-detail-on-burn.md)).
   at a time (about 85 MB each) and the VAE makes its large layers in strips, so a 1024-px tile held at most 2.5 GB of
   Burn's memory, measured through Burn on an M4 ([progress](../progress/2026-12-11-fine-detail-4gb-card.md)), and a
   card with 4 GB of its own is enough. Smaller cards are told so before the download.
+- **Short pieces of work.** The card also draws the desktop, and Windows resets a card that does not let other work in
+  within about two seconds; RePixel then loses the card until it is started again. So where the model takes turns, the
+  transformer's layers go over 1024 tokens at a time and the VAE's over a few strips, the card finishing each piece
+  before it is given the next. The dust and color model does the same. If the card is reset anyway, the window stays at
+  0% until Burn is updated to a release that has cubecl's fix
+  ([progress](../progress/2026-12-25-fine-detail-while-the-pc-is-used.md)).
 - **What is checked on a PC.** The card is the one Burn's work runs on. Its own memory is the figure its display
   driver records in the registry (`HardwareInformation.qwMemorySize`, 64-bit; the 32-bit figure and WMI's
   `AdapterRAM` stop at 4 GB), in the driver entry whose hardware id names the card's PCI vendor and device ids, so it

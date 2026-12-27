@@ -462,6 +462,10 @@ fn enhance(job: JobId, image: ImageId, task: &EnhanceTask, runners: &Runners, ca
         Ok(source) => source,
         Err(message) => return Update::Failed { job, message },
     };
+    // Refused before dust removal, colorizing or repair take their time.
+    if let Err(e) = repixel_enhancement::check(runner, Picture { dimensions: source.dimensions, rgba: &source.rgba }, task.request, task.detail) {
+        return Update::Failed { job, message: e.to_string() };
+    }
     let Restored { image: source, dust, color, .. } = match restored(job, source, task, runners, cancel, send) {
         Ok(done) => done,
         Err(stopped) => return stopped.update(job),
@@ -497,7 +501,7 @@ fn enhance(job: JobId, image: ImageId, task: &EnhanceTask, runners: &Runners, ca
                 let mut progress = |done: u32, total: u32| send(Update::Progress { job, done: tiles + done, total: tiles + total, left: None });
                 // The fine-detail model would take minutes per face and could redraw it; restored faces are resampled
                 // instead.
-                let enlarger = (task.model != UpscaleModel::FineDetail).then_some(runner);
+                let enlarger = (!task.model.is_fine_detail()).then_some(runner);
                 repixel_enhancement::restore_faces(restorer, enlarger, picture, &mut out, strength, cancel, &mut progress)?
             }
             None => 0,

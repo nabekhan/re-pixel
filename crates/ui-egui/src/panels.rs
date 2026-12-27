@@ -38,8 +38,8 @@ use craft::ui::table::Table;
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::value_drag::{Slider, SliderScale};
 use repixel_core::{
-    Colorize, ComparisonMode, CropRatio, DustRemoval, FaceRestore, ImageId, JobState, MAX_CREATIVITY, MAX_STRAIGHTEN, Orientation, Region, ScaleRequest,
-    SourceDetail, Straighten, UpscaleModel,
+    Colorize, ComparisonMode, CropRatio, DustRemoval, FaceRestore, FineDetailVersion, ImageId, JobState, MAX_CREATIVITY, MAX_STRAIGHTEN, Orientation, Region,
+    ScaleRequest, SourceDetail, Straighten, UpscaleModel,
 };
 use repixel_engine::{Availability, Command, DownloadModel, ImageEntry, JobEntry, JobKind, Outcome};
 use repixel_image_io::ColorHandling;
@@ -104,7 +104,8 @@ fn model_use(model: UpscaleModel) -> &'static str {
         UpscaleModel::WebPhoto => "Photos shrunk or recompressed for the web",
         UpscaleModel::Art => "Drawings, anime and cartoons",
         UpscaleModel::Text => "Screenshots, scans and text",
-        UpscaleModel::FineDetail if cfg!(target_os = "macos") => "Draws new detail; slow, needs 16 GB of memory",
+        UpscaleModel::FineDetail | UpscaleModel::FineDetailLight if cfg!(target_os = "macos") => "Draws new detail; slow, needs 16 GB of memory",
+        UpscaleModel::FineDetailLight => "Draws new detail; slow, needs a 4 GB graphics card and 8 GB of memory",
         UpscaleModel::FineDetail => "Draws new detail; slow, needs a 4 GB graphics card and 16 GB of memory",
     }
 }
@@ -1154,6 +1155,13 @@ struct ModelRow {
     job: Option<JobEntry>,
 }
 
+/// Why a model's last download failed, when it did.
+fn download_failure(ui: &mut Ui, tr: &crate::tr::Tr, job: Option<&JobEntry>) {
+    if let Some(JobEntry { state: JobState::Failed { message }, .. }) = job {
+        let _ = Text::new(format!("{} {message}", tr.t("Download failed:"))).show(ui);
+    }
+}
+
 /// A download's progress bar and how far it has got: "Downloading GFPGAN v1.4 · 120 MB / 349 MB".
 fn download_progress(ui: &mut Ui, tr: &crate::tr::Tr, job: &JobEntry) {
     let _ = match job.state.fraction() {
@@ -1663,14 +1671,17 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
         Availability::Unavailable { reason } => (tr.t("No model available"), Some(reason.clone())),
     };
     // Each model: whether it is installed, its download's size, and its latest download job.
-    let latest_download =
-        |model: DownloadModel| app.engine().state().jobs.iter().rev().find(|j| j.kind == JobKind::Download && j.name == model.label()).cloned();
-    // Each row is a choice offered; "Photo" shows the version Preferences chose (its state, download and line).
-    let photo_version = app.engine().state().photo_version;
+    let latest_download_of = |models: &[DownloadModel]| {
+        app.engine().state().jobs.iter().rev().find(|j| j.kind == JobKind::Download && models.iter().any(|m| m.label() == j.name)).cloned()
+    };
+    let latest_download = |model: DownloadModel| latest_download_of(&[model]);
+    // Each row is a choice offered; "Photo" and "Fine detail" show the version chosen (its state, download and line).
+    let fine_detail_version = app.engine().state().fine_detail_version;
+    let fine_detail_choice = app.fine_detail_choice() && matches!(app.availability(fine_detail_version.model()), Availability::Ready { .. });
     let models: Vec<ModelRow> = UpscaleModel::ALL
         .iter()
         .map(|&m| {
-            let runs = m.resolve(photo_version);
+            let runs = app.engine().state().runs(m);
             let download = DownloadModel::upscaler(runs);
             ModelRow {
                 model: m,
@@ -1678,7 +1689,12 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
                 ready: matches!(app.availability(runs), Availability::Ready { .. }),
                 bytes: app.download_size(download),
                 download,
-                job: latest_download(download),
+                // The window of either version of Fine detail downloads the other as well.
+                job: if m == UpscaleModel::FineDetail {
+                    latest_download_of(&FineDetailVersion::ALL.map(|v| DownloadModel::upscaler(v.model())))
+                } else {
+                    latest_download(download)
+                },
             }
         })
         .collect();
@@ -1705,7 +1721,7 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
     let sharpen = current.sharpen;
     let denoise = current.denoise;
     let compression = current.compression;
-    let creativity = current.creativity;
+    let creativity = current.creativity_for(fine_detail_version);
     let color_strength = current.color_strength;
     let enlarges = current.enlarges();
     let repair_model = app.compression().clone();
@@ -1851,11 +1867,19 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
                         if row.model == UpscaleModel::FineDetail {
                             let _ = Text::new(tr.t("Slow \u{b7} draws new detail")).shade(Shade::Muted).show(ui);
                         }
+                        let downloading = row.job.as_ref().filter(|j| !j.state.is_final());
                         if row.ready {
+                            // Its other version may be on its way.
+                            if row.model == UpscaleModel::FineDetail {
+                                match downloading {
+                                    Some(job) => download_progress(ui, &tr, job),
+                                    None => download_failure(ui, &tr, row.job.as_ref()),
+                                }
+                            }
                             continue;
                         }
                         // Not installed: its download, whose window says first what the model is, or how far it has got.
-                        match row.job.as_ref().filter(|j| !j.state.is_final()) {
+                        match downloading {
                             Some(job) => download_progress(ui, &tr, job),
                             None => {
                                 let size = row.bytes.map(|b| format!(" ({})", crate::app::size_text(b))).unwrap_or_default();
@@ -1863,9 +1887,7 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
                                 if Button::new(label).icon(IconId::new("cloud")).show(ui).clicked() {
                                     edits.download = Some(row.download);
                                 }
-                                if let Some(JobEntry { state: JobState::Failed { message }, .. }) = &row.job {
-                                    let _ = Text::new(format!("{} {message}", tr.t("Download failed:"))).show(ui);
-                                }
+                                download_failure(ui, &tr, row.job.as_ref());
                             }
                         }
                     }
@@ -1879,7 +1901,11 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
                         let _ = Text::new(tr.t("New detail")).role(TypeRole::BodyStrong).show(ui);
                         let _ = Text::new(shown.clone()).show(ui);
                     });
-                    let note = tr.t("Lower for text, faces and documents; higher levels draw more that was never in the picture.");
+                    let mut note = tr.t("Lower for text, faces and documents; higher levels draw more that was never in the picture.");
+                    // Why it starts higher than the full version, which repairs such a photo at 4.
+                    if fine_detail_version == FineDetailVersion::Light {
+                        note = format!("{note} {}", tr.t("Below 6, very blurry photos may stay soft."));
+                    }
                     let out = Slider::new(Bind::bound(&mut level), 0.0..=f64::from(MAX_CREATIVITY))
                         .label(tr.t("New detail"))
                         .step(1.0)
@@ -1895,6 +1921,18 @@ fn settings(ui: &mut Ui, app: &mut RePixelApp) {
                         edits.creativity = Some(level.round().clamp(0.0, f64::from(MAX_CREATIVITY)) as u8);
                     }
                     let _ = Text::new(note).shade(Shade::Muted).show(ui);
+                    // Its version, where this computer can run either; it is changed in the window that downloads them.
+                    if fine_detail_choice {
+                        Field::new(tr.t("Version")).show(ui, |ui, _| {
+                            let _ = Row::new().show(ui, |ui, _| {
+                                let _ = Text::new(tr.t(crate::fine_detail::name(fine_detail_version))).show(ui);
+                                let downloading = models.iter().any(|r| r.model == UpscaleModel::FineDetail && r.job.as_ref().is_some_and(|j| !j.state.is_final()));
+                                if Button::new(tr.t("Change Version\u{2026}")).enabled(!downloading).show(ui).clicked() {
+                                    edits.download = Some(DownloadModel::upscaler(fine_detail_version.model()));
+                                }
+                            });
+                        });
+                    }
                     if let Some(estimate) = &estimate {
                         Field::new(tr.t("Time")).show(ui, |ui, _| {
                             let _ = Text::new(estimate.clone()).show(ui);

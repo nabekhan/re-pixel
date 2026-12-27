@@ -143,33 +143,19 @@ fn candle_cpu() -> repixel_upscale_candle::Device {
 }
 
 /// An install from before the graphics-card route left the tool on the processor route; installing again moves
-/// RePixel's choice to the card where the GPU is preferred, and the devices readout follows.
+/// RePixel's choice to the card where a card answers (macOS), and the devices readout follows.
 #[test]
 fn installing_again_moves_an_earlier_processor_choice_to_the_graphics_card() {
-    let gpu = if cfg!(target_os = "macos") { "Metal GPU" } else { "graphics card" };
-    if !((cfg!(target_os = "macos") || repixel_upscale_diffusion::linux_shared_gpu()) && repixel_upscale_burn::graphics_card_answers()) {
+    let Some(pth) = checkpoint() else { return };
+    if !(cfg!(target_os = "macos") && repixel_upscale_burn::graphics_card_answers()) {
         eprintln!("skipped: no graphics card answers here");
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    // A tiny 4x SRVGG network keeps the binding test independent of downloaded checkpoints.
-    let pth = dir.path().join("general.safetensors");
-    let mut header = serde_json::Map::new();
-    let mut end = 0;
-    for (layer, shape) in [("0.weight", vec![4, 3, 3, 3]), ("0.bias", vec![4]), ("1.weight", vec![4]), ("2.weight", vec![48, 4, 3, 3]), ("2.bias", vec![48])] {
-        let start = end;
-        end += shape.iter().product::<usize>() * 4;
-        header.insert(format!("body.{layer}"), serde_json::json!({"dtype":"F32","shape":shape,"data_offsets":[start,end]}));
-    }
-    let header = serde_json::to_vec(&header).unwrap();
-    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
-    bytes.extend(header);
-    bytes.resize(bytes.len() + end, 0);
-    std::fs::write(&pth, bytes).unwrap();
     let store = dir.path().join("connections.json");
     let inference = Inference::with_store(&store).unwrap();
     let first = inference.install_upscaler(&pth).unwrap();
-    assert_eq!(inference.devices_label().as_deref(), Some(gpu), "a fresh install chooses the card");
+    assert_eq!(inference.devices_label().as_deref(), Some("Metal GPU"), "a fresh install chooses the card");
     // What an earlier version did, in another store: the processor route alone, as the tool's choice.
     let feature = repixel_inference::upscale_feature().unwrap();
     let old = tempfile::tempdir().unwrap();
@@ -185,9 +171,9 @@ fn installing_again_moves_an_earlier_processor_choice_to_the_graphics_card() {
     );
     old_desk.enable_native_with(&feature, "candle", &first.weights).unwrap();
     let earlier = Inference::with_store(&old_store).unwrap();
-    assert_ne!(earlier.devices_label().as_deref(), Some(gpu), "the earlier install runs on the processor route");
+    assert_ne!(earlier.devices_label().as_deref(), Some("Metal GPU"), "the earlier install runs on the processor route");
     earlier.install_upscaler(&pth).unwrap();
-    assert_eq!(earlier.devices_label().as_deref(), Some(gpu), "installing again moves it to the card");
+    assert_eq!(earlier.devices_label().as_deref(), Some("Metal GPU"), "installing again moves it to the card");
 }
 
 /// Version 0.2.1 and earlier registered the art, text and repair routes under the id of the model whose network they
@@ -306,7 +292,7 @@ fn files_that_are_not_the_fine_detail_model_are_not_installed() {
     assert!(!dir.path().join("models").join(repixel_inference::WEIGHTS_FOLDER).join(QUANTIZED_FILE).exists(), "nothing was converted");
 }
 
-/// Where this computer does not meet Fine detail's requirements (a PC whose card or memory is too small), the
+/// Where this computer does not meet Fine detail's requirements (Linux; a PC whose card or memory is too small), the
 /// model does not run either, for the reason its download gives.
 #[test]
 fn where_fine_detail_is_refused_it_does_not_run_for_the_reason_its_download_gives() {
@@ -356,9 +342,17 @@ fn a_graphics_card_is_accepted_at_the_persons_risk_only_where_its_memory_cannot_
 
 #[test]
 fn the_fine_detail_model_installs_in_8_bits_and_only_its_own_original_goes() {
-    use repixel_upscale_diffusion::{CONFIG_FILE, QUANTIZED_FILE, TRANSFORMER_FILE, VAE_FILE};
-    let Some(source) = cached("kandinsky-imagesr-2.0/kandinsky-imagesr-2.0-transformer.safetensors") else { return };
-    let room = repixel_inference::download_room(repixel_inference::Downloadable::Upscaler(UpscaleModel::FineDetail)).unwrap();
+    installs_in_8_bits_and_only_its_own_original_goes(repixel_core::FineDetailVersion::Full, repixel_upscale_diffusion::Version::Full);
+}
+
+#[test]
+fn the_light_fine_detail_model_installs_in_8_bits_and_only_its_own_original_goes() {
+    installs_in_8_bits_and_only_its_own_original_goes(repixel_core::FineDetailVersion::Light, repixel_upscale_diffusion::Version::Light);
+}
+
+fn installs_in_8_bits_and_only_its_own_original_goes(version: repixel_core::FineDetailVersion, files: repixel_upscale_diffusion::Version) {
+    let Some(source) = cached(&format!("kandinsky-imagesr-2.0/{}", files.transformer_file())) else { return };
+    let room = repixel_inference::download_room(repixel_inference::Downloadable::Upscaler(version.model())).unwrap();
     if let Some(refusal) = room.and_then(|r| r.refusal) {
         eprintln!("skipped: {refusal}");
         return;
@@ -371,18 +365,21 @@ fn the_fine_detail_model_installs_in_8_bits_and_only_its_own_original_goes() {
     let source = std::fs::canonicalize(source).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let inference = Inference::with_store(dir.path().join("connections.json")).unwrap();
-    // The publisher's files where a download puts them; the 7.9 GB transformer linked, not copied.
+    // The publisher's files where a download puts them; the transformer of several GB linked, not copied.
     let folder = dir.path().join("models").join(repixel_inference::WEIGHTS_FOLDER);
     std::fs::create_dir_all(&folder).unwrap();
-    let own = folder.join(TRANSFORMER_FILE);
+    let own = folder.join(files.transformer_file());
     std::fs::hard_link(&source, &own).unwrap();
-    for file in [CONFIG_FILE, VAE_FILE] {
+    for file in [files.config_file(), repixel_upscale_diffusion::VAE_FILE] {
         std::fs::copy(found.with_file_name(file), folder.join(file)).unwrap();
     }
     let installed = inference.install_fine_detail(&own).unwrap();
     assert!(installed.bound, "nothing else was chosen for the tool");
-    assert!(matches!(inference.fine_detail_status(), UpscaleStatus::Ready { .. }));
-    let q8 = folder.join(QUANTIZED_FILE);
+    for each in repixel_core::FineDetailVersion::ALL {
+        assert_eq!(matches!(inference.status(each.model()), UpscaleStatus::Ready { .. }), each == version, "only {version:?} runs: {each:?}");
+    }
+    assert_eq!(inference.fine_detail_version(), version, "the one installed is the one used");
+    let q8 = folder.join(files.quantized_file());
     assert!(std::fs::metadata(&q8).unwrap().len() < std::fs::metadata(&source).unwrap().len() * 3 / 5, "the 8-bit file is the one kept");
     assert!(!own.exists(), "RePixel's own copy of the original goes once converted");
     assert!(source.is_file(), "a file the person keeps elsewhere stays");

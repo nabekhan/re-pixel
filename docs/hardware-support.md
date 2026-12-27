@@ -4,7 +4,8 @@
 `realesr-general-x4v3` model runs there on the **graphics card through Burn** (wgpu with native Metal shaders): the
 route RePixel prefers on macOS. The processor route (Candle, with Apple's Accelerate, sharing tiles with Candle's own
 Metal kernels) remains for computers where no card answers. Both match an independent ONNX runtime within 1/255.
-Windows registers the graphics card when one answers. General and Art default to the CPU there. Windows installers (x64, ARM64) are built and test-installed on GitHub's runners
+Nothing else is verified: on Windows and Linux the graphics-card route is registered where a card answers but not
+preferred. Windows installers (x64, ARM64) are built and test-installed on GitHub's runners
 ([packaging/](../packaging/README.md)), which have no graphics card. On one Windows PC with a card (an NVIDIA RTX 3070,
 8 GB), every model has run in the CLI. Photo (both versions), Web photo, Text, Compression repair, Faces and Fine
 detail ran through Burn on Vulkan. General and Art ran on the processor through Candle, the route RePixel binds there.
@@ -16,25 +17,13 @@ Colorize uses the same model with the same work as one of its tiles. There it to
 loading included, with at most 3.7 GB of the card's memory for RePixel and 5.0 GB in use on the whole card (2026-12-25).
 A large scan has many tiles, so removing its dust can take hours on such a card; that is worked out, not measured.
 Fine detail is offered on Windows PCs with a graphics card with at least 4 GB of its own memory and at least 16 GB of
-memory ([below](#fine-detail-on-a-pc-2026-12-09-rtx-3070-8-gb), [4 GB](#fine-detail-on-a-4-gb-card-2026-12-11)). On
+memory, or 8 GB for its [light version](#fine-details-light-version-2026-12-26) ([below](#fine-detail-on-a-pc-2026-12-09-rtx-3070-8-gb), [4 GB](#fine-detail-on-a-4-gb-card-2026-12-11)). On
 Linux (a preview since 0.3.0) the window has run from source on one desktop, KDE on Wayland
 ([issue 7](https://github.com/juansebsol/re-pixel/issues/7)), and the packages are installed and their CLI run on
 GitHub's Ubuntu and Fedora machines, x86_64 and aarch64, which have no graphics card
-([progress](progress/2026-12-11-linux-packages.md)). Machines without a hardware GPU cannot download the large models. In
-an earlier community test with the Linux restriction removed, it ran on an AMD Radeon RX 7900 XT: a 410 × 531 image enlarged 4× to
+([progress](progress/2026-12-11-linux-packages.md)). Fine detail is refused there before anything is downloaded. In
+a community test with that check removed, it ran on an AMD Radeon RX 7900 XT: a 410 × 531 image enlarged 4× to
 1640 × 2124 in 429.4 s, without errors (reported 2026-12-15). No other model has been measured there.
-
-## Linux hardware checks
-
-RePixel matches Burn's selected GPU to a Vulkan or OpenGL adapter and checks that it can compute. Software renderers and unidentified adapters cannot download Fine detail or the shared dust and color model. Both need at least 15 GiB of reported RAM on Linux. A nominal 16 GB computer may reserve some RAM for hardware.
-
-General and Art prefer the GPU on integrated Linux systems. Dedicated cards use block transfers for large models and require 4 GB of graphics memory. If the driver does not expose its size, confirm the capacity before downloading. Linux time estimates appear after a local run.
-
-Run the synthetic GPU tests from the checkout before reporting hardware support. The flag makes a missing hardware adapter fail the test. Record the adapter and any skipped checks. Full model comparisons still require cached weights.
-
-```sh
-REPIXEL_GPU_REQUIRED=1 cargo test -p repixel-upscale-diffusion --test it -- --nocapture --test-threads=1
-```
 
 RePixel keeps two questions apart: what draws the window (the framework's wgpu renderer) and what runs a model
 (a Craft AI engine). A GPU that wgpu can draw on is not proof that an engine can run a given network on it. On
@@ -181,6 +170,20 @@ Auto shrank the crop to its real detail and ran a small first pass; since 2026-1
 - **The strips cost no time here.** Tiles took as long as before.
 - **Tried on this one card only.** No real card with 4 GB has been tried. The simulated card still ran at the
   RTX 3070's speed, and cards with 4 GB are older and slower.
+
+## Fine detail's light version (2026-12-26)
+
+Fine detail has a light version since 2026-12-26 ([progress](progress/2026-12-26-fine-detail-light.md)): Kandinsky ImageSR 2.0
+Flash, with 2.03 billion parameters instead of 3.96. RePixel offers it on Windows PCs with at least 8 GB of memory; the graphics
+card needs 4 GB of its own, as for the full version.
+
+- **On a PC, the memory it saves is the PC's own.** While the VAE works, the transformer waits in the PC's memory: 2.2 GB instead
+  of 4.2 GB. The graphics card holds one block at a time in either version.
+- **Measured on an Apple M5 Pro** (peak memory of the whole process, GB of 10⁹ bytes): 6.9 GB, against 8.9 GB for the full version.
+  A tile's transformer step took 9.5–10.7 s, against 11.2–13.6 s.
+- **A Mac still needs 16 GB of memory for it:** the graphics card shares the memory, and 6.9 GB is too much for a Mac with 8 GB.
+- **Not measured:** any Windows PC, and so any PC with 8 GB of memory. The 8 GB is worked out from the full version, whose process
+  held at most 5.1 GB of the PC's memory on the RTX 3070 above, less the 2 GB saved.
 
 ## Faces (2026-11-25, Apple M4, `GFPGANv1.4`, float32)
 

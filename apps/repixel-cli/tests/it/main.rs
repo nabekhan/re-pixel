@@ -94,10 +94,12 @@ fn bad_arguments_exit_with_two() {
 
 #[test]
 fn the_fine_detail_download_names_its_three_files_and_their_terms() {
-    let (code, out, err) = cli(&["models", "terms", "fine-detail"]);
-    assert_eq!(code, 0, "{err}");
-    assert_eq!(out.matches(", huggingface.co)").count(), 3, "the transformer, its configuration and the VAE: {out}");
-    assert!(out.contains("MIT") && out.contains("Apache-2.0"), "{out}");
+    for version in ["fine-detail", "fine-detail-light"] {
+        let (code, out, err) = cli(&["models", "terms", version]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out.matches(", huggingface.co)").count(), 3, "the transformer, its configuration and the VAE: {out}");
+        assert!(out.contains("MIT") && out.contains("Apache-2.0"), "{out}");
+    }
 }
 
 #[test]
