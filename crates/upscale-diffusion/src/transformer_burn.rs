@@ -5,22 +5,16 @@
 //! Mac), rounded where Candle rounds, so the two give the same velocity up to rounding. WGSL, the shading language
 //! of other cards on Burn's wgpu route, has no bf16, so there the activations are f32: no rounding at all, and a few
 //! hundred MB more at once on a 1024-px tile.
-//! - the blocks' linear layers are Burn's block-scaled 8-bit tensors made from the very Q8_0 bytes Candle uses (one
-//!   f16 scale and 32 signed bytes per block, from RePixel's file or quantized the same way as the publisher's file is
-//!   read), multiplied in f32;
-//! - the layer norms, the queries' and keys' RMS norms, the rotary positions, the residuals and the modulation run in
-//!   f32;
-//! - attention runs in the activations' type through Burn's plain attention (scores, softmax, product), one head at
-//!   a time on a 1024-px tile. All 20 heads at once would hold 20 × 4096² scores, twice over with the softmax: 2.7 GB
-//!   in f32, more than an 8 GB card has beside the weights. One head at a time holds about 0.13 GB. The scale is
-//!   given, which keeps Burn on its plain attention: left to choose on an RTX 3070, Burn took other kernels, and the
-//!   step took 7 to 18 times as long.
+//! - Linear layers keep Q8_0 weights. Linux can multiply in FP16, expanding a single matrix on Apple Vulkan.
+//! - Layer norms, rotary positions, residuals and modulation use f32.
+//! - Explicit attention scaling keeps Burn on plain attention. Linux batches four heads on a 1024-px tile.
+//!   Other platforms batch one. All 20 heads would need 2.7 GB for the f32 scores and softmax alone.
 //!
 //! The 2 × 2 patches are cut and put back on the processor, which is exact and cheap (a 128 × 128 latent).
 //!
 //! The weights can also wait in the processor's memory ([`HostTransformer`]) and go to the card one block at a time
 //! during a step, so that on a graphics card with memory of its own the VAE has the card to itself while it works, and
-//! the step itself holds one block's weights rather than all of them (runner.rs).
+//! the step keeps at most one extra block in flight (runner.rs).
 
 use crate::config::{Config, LATENT_CHANNELS};
 use crate::quantize::{Q8_BLOCK_BYTES, packed_row_bytes, q8_0};
@@ -62,7 +56,7 @@ fn products(device: &Device, activations: FloatDType) -> FloatDType {
     if half(device, activations) { FloatDType::F16 } else { FloatDType::F32 }
 }
 
-/// A linear layer, `y = x Wᵀ + b`, with W kept transposed (`[in, out]`) and b as a row (`[1, out]`).
+/// A linear layer, `y = x Wᵀ + b`, with b as a row (`[1, out]`).
 enum Linear {
     /// 8-bit weights; the bias in f32. Multiplies in `products` (f32, or f16 where [`products`] says) and gives
     /// `output`, the activations' type.
@@ -76,10 +70,10 @@ impl Linear {
     fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         match self {
             Linear::Quantized { weight, bias, products, output } => {
-                let y = match products {
-                    FloatDType::F32 => x.cast(FloatDType::F32).matmul(weight.clone()),
-                    half => x.cast(*half).matmul(weight.clone()).cast(FloatDType::F32),
-                };
+                // The M1 multiplies dense FP16 faster. Expand only the current matrix, before transposing its Q8 blocks.
+                let weight =
+                    if *products == FloatDType::F16 && crate::runner::apple_vulkan() { weight.clone().dequantize().cast(*products) } else { weight.clone() };
+                let y = x.cast(*products).matmul(weight.transpose()).cast(FloatDType::F32);
                 match bias {
                     Some(b) => y + b.clone(),
                     None => y,
@@ -165,7 +159,7 @@ impl HostLinear {
         let row = |b: &TensorData| card::<1>(b, device).unsqueeze_dim::<2>(0);
         match self {
             HostLinear::Quantized { weight, bias } => Linear::Quantized {
-                weight: card::<2>(weight, device).transpose(),
+                weight: card::<2>(weight, device),
                 bias: bias.as_ref().map(row),
                 products: products(device, activations),
                 output: activations,
@@ -285,18 +279,9 @@ impl HostTransformer {
         })
     }
 
-    /// The velocity, as [`BurnTransformer::velocity`] gives it, with the blocks sent to `device` one at a time from
-    /// memory or the checked file. Each block's weights reach the card just before it runs and
-    /// leave it once it has, so the card holds one block (about 85 MB in 8 bits) instead of all fifty (4.2 GB). The
-    /// same weights reach the card once per step either way.
-    ///
-    /// Each block computes as it does on the card, to the bit, because no upload falls inside a stretch of the step's
-    /// queued work: Burn fuses each stretch as a whole, and an upload inside one splits it, so its kernels are fused
-    /// and chosen otherwise and round a little differently. The first block goes to the card, and is synced there,
-    /// before the step queues anything (the patches, the embedding and the first block are one stretch, as on the
-    /// card), and each later block once the block before it has finished. Uploading the first block in the step, after
-    /// the embedding was queued, put GitHub's macOS runner a few levels off on a third of a tile's values, run after
-    /// run, where Apple M4 and RTX 3070 cards were not.
+    /// Stream blocks from memory or the checked file. Each holds about 85 MB of 8-bit weights.
+    /// Upload the first before embedding. A mid-block upload splits Burn's fusion and changed rounding
+    /// on the macOS runner. Apple Vulkan can prepare the next block after dispatching the current one.
     pub(crate) fn velocity_block_by_block(
         &self,
         device: &Device,
@@ -366,11 +351,13 @@ fn scheme(device: &Device) -> QuantScheme {
 
 /// Splits Q8_0 blocks (an f16 scale, then 32 signed bytes) into values and scales; `None` unless they are exactly the
 /// blocks of `values` numbers.
-fn unpack(packed: &[u8], values: usize) -> Option<(Vec<i8>, Vec<f32>)> {
+fn unpack(packed: &[u8], values: usize, scale: ScaleDtype) -> Option<(Vec<i8>, Vec<f32>)> {
     if !values.is_multiple_of(32) || packed.len() != packed_row_bytes(values).ok()? {
         return None;
     }
-    let mut q = Vec::with_capacity(values);
+    // Burn appends the scales to this buffer. Leave room so it can keep the allocation.
+    let scale_bytes = if scale == ScaleDtype::F16 { 2 } else { 4 };
+    let mut q = Vec::with_capacity(values + values / 32 * scale_bytes);
     let mut scales = Vec::with_capacity(values / 32);
     for block in packed.as_chunks::<Q8_BLOCK_BYTES>().0 {
         let [lo, hi, rest @ ..] = block;
@@ -483,11 +470,9 @@ impl BlockReader for Reader<'_> {
 impl Reader<'_> {
     /// An 8-bit layer from its Q8_0 blocks, `[output, input / 32 × 34]` bytes.
     fn quantized(&mut self, name: &str, packed: &[u8], prefix: &str, input: usize, output: usize, bias: bool) -> Result<HostLinear, LoadError> {
-        let (values, scales) = unpack(packed, output * input).ok_or_else(|| WeightsError::Config(format!("{name} is not whole 8-bit blocks")))?;
+        let (values, scales) =
+            unpack(packed, output * input, self.scheme.scale_dtype()).ok_or_else(|| WeightsError::Config(format!("{name} is not whole 8-bit blocks")))?;
         let weight = TensorData::quantized(values, [output, input], self.scheme, &scales, None);
-        // Appending the scales grew the buffer to about twice the values; while the weights wait in the processor's
-        // memory between steps, a copy of exactly its bytes holds half as much.
-        let weight = TensorData::try_from_bytes_vec(weight.as_bytes().to_vec(), [output, input], weight.dtype()).unwrap_or(weight);
         let bias = if bias { Some(self.floats(&format!("{prefix}.bias"), [output])?) } else { None };
         Ok(HostLinear::Quantized { weight, bias })
     }
@@ -621,11 +606,17 @@ impl BurnTransformer {
         let x = Tensor::<2>::from_data(TensorData::new(patches, [g * g, 4 * c]), &self.device).cast(self.activations);
         let mut x = self.embed.forward(x);
         let sync = |what: &str| self.device.sync().map_err(|e| Fault::Failed(format!("{what}: {e:?}")));
-        for (i, b) in blocks.enumerate() {
+        let mut blocks = blocks.enumerate().peekable();
+        while let Some((i, b)) = blocks.next() {
             if stop() {
                 return Err(Fault::Cancelled);
             }
             x = self.block(b?.borrow(), x, row);
+            // With streamed weights, start the M1 GPU before reading the next block from disk.
+            if self.blocks.is_empty() && crate::runner::apple_vulkan() {
+                self.device.flush().map_err(|e| Fault::Failed(format!("dispatching a block: {e:?}")))?;
+                blocks.peek();
+            }
             sync("a block")?;
             crate::runner::ease_pressure(&self.device);
             progress(i + 1, count);
