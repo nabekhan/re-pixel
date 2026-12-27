@@ -16,7 +16,7 @@
 //! about half the memory, within 1.1 levels of BF16 on average (docs/design/kandinsky-imagesr.md).
 
 use crate::config::{Config, LATENT_CHANNELS};
-use crate::quantize::Q8_BLOCK_BYTES;
+use crate::quantize::packed_row_bytes;
 use crate::weights::{Dtype, Weights, WeightsError};
 use crate::{Fault, LoadError};
 use candle_core::quantized::{GgmlDType, QMatMul, QTensor, ggml_file};
@@ -154,7 +154,7 @@ impl Reader<'_> {
         }
         // The shape check makes the bytes exactly the blocks of an `output × input` weight, which Candle reads as
         // they are.
-        let (_, bytes) = self.weights.bytes(name, &[output, input / 32 * Q8_BLOCK_BYTES])?;
+        let (_, bytes) = self.weights.bytes(name, &[output, packed_row_bytes(input)?])?;
         let q = ggml_file::qtensor_from_ggml(GgmlDType::Q8_0, &bytes, vec![output, input], self.device)?;
         let bias = if bias { Some(self.tensor(&format!("{prefix}.bias"), &[output])?.to_dtype(DType::F32)?) } else { None };
         Ok(Linear::Quantized { matmul: QMatMul::from_qtensor(q)?, bias })

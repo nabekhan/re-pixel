@@ -46,7 +46,7 @@ pub use klein::{
 pub use quantize::{Q8_FORMAT, quantize_transformer};
 pub use resize::bicubic;
 pub use runner::{
-    DiffusionRunner, GraphicsCard, LoadedDiffusion, TransformerEngine, Turns, graphics_card, graphics_card_answers, linux_adapter, linux_max_tile_pixels,
+    DiffusionRunner, GpuBuffer, GraphicsCard, LoadedDiffusion, TransformerEngine, Turns, graphics_card, graphics_card_answers, linux_adapter, linux_buffer,
     linux_shared_gpu,
 };
 pub use weights::WeightsError;
@@ -94,6 +94,7 @@ impl From<candle_core::Error> for LoadError {
 #[derive(Debug)]
 pub(crate) enum Fault {
     Cancelled,
+    Load(LoadError),
     Failed(String),
 }
 

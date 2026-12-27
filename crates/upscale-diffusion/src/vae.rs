@@ -458,8 +458,6 @@ impl Vae {
     /// Reads the VAE, whose latent has `latent` channels, from `weights`. `half_decoder`: decode in f16. `layers`: how
     /// its large layers are made.
     pub(crate) fn load(weights: &mut Weights, device: &Device, latent: usize, half_decoder: bool, layers: Layers) -> Result<Vae, WeightsError> {
-        // Whole-layer normalization expands FP16 to FP32 and can exceed the Apple Vulkan binding limit.
-        let layers = if crate::runner::apple_vulkan() { Layers::InStrips } else { layers };
         let encoder_dtype = FloatDType::F32;
         let decoder_dtype = if half_decoder { FloatDType::F16 } else { FloatDType::F32 };
         let downs = count(weights, "encoder.down_blocks", "resnets.0.conv1.weight");

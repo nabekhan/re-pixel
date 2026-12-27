@@ -409,6 +409,21 @@ fn damaged_and_hostile_weight_files_are_errors_not_panics() {
         std::fs::write(&weights, bytes).unwrap();
         assert!(LoadedDiffusion::load(&weights).is_err(), "{why}");
     }
+
+    let config = dir.path().join(CONFIG_FILE);
+    let mut dimensions: serde_json::Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    let tensor = r#"{"visual_transformer_blocks.0.self_attention.to_query.weight":{"dtype":"U8","shape":[1,1],"data_offsets":[0,1]}}"#;
+    std::fs::write(&weights, file_with(tensor, 1)).unwrap();
+    dimensions["model_dim"] = (usize::MAX - 31).into();
+    std::fs::write(&config, dimensions.to_string()).unwrap();
+    let load = || LoadedDiffusion::load_taking_turns(&weights, true, TransformerEngine::Burn, Turns::On);
+    let error = load().err().expect("packed row length overflows");
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(error.to_string().contains("too wide"));
+
+    dimensions["axes_dims"] = serde_json::json!([usize::MAX - 1, 2, 2]);
+    std::fs::write(&config, dimensions.to_string()).unwrap();
+    assert!(load().err().unwrap().to_string().contains("rotary axes"));
 }
 
 #[test]
@@ -445,6 +460,34 @@ fn the_8_bit_file_gives_what_quantizing_as_it_is_read_gives() {
         assert_eq!(model.upscale_rgb(&tile, 16, 4).unwrap(), from_q8, "a second tile must reread the same packed blocks");
     }
     assert_eq!(from_q8, from_publisher, "the same 8-bit weights either way");
+}
+
+#[test]
+fn packed_blocks_are_checked_before_use_and_read_on_demand() {
+    let dir = tempfile::tempdir().unwrap();
+    let q8 = dir.path().join(QUANTIZED_FILE);
+    quantize_transformer(&synthetic(dir.path()), &q8).unwrap();
+    let load = || LoadedDiffusion::load_taking_turns(&q8, true, TransformerEngine::Burn, Turns::On);
+    let mut file = std::fs::read(&q8).unwrap();
+    let key = b"visual_transformer_blocks.1.self_attention.key_norm.weight";
+    let offset = file.windows(key.len()).position(|bytes| bytes == key).unwrap();
+    file[offset] = b'x';
+    std::fs::write(&q8, &file).unwrap();
+    let error = load().err().expect("missing tensor in the second block");
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(error.to_string().contains("key_norm.weight"));
+
+    if !gpu() || !repixel_upscale_diffusion::linux_shared_gpu() {
+        return;
+    }
+    file[offset] = key[0];
+    std::fs::write(&q8, file).unwrap();
+    let model = load().unwrap();
+    // A cached model would still finish the tile after its file was truncated.
+    std::fs::File::create(&q8).unwrap();
+    let error = model.upscale_rgb(&scene(16), 16, 4).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(error.to_string().contains("could not be read"));
 }
 
 #[test]

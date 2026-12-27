@@ -19,7 +19,7 @@ mod sampler;
 
 use crate::gguf::Gguf;
 use crate::runner::{Lease, card_failed, file_name, graphics_card_answers, guarded, tile_in, tile_out};
-use crate::vae::{Layers, Vae};
+use crate::vae::Vae;
 use crate::weights::{Weights, WeightsError};
 use crate::{ENGINE, Turns};
 use burn::tensor::{FloatDType, f16};
@@ -48,6 +48,15 @@ pub const KLEIN_TILE: u32 = 768;
 /// The latent's channels, and the pixels along a side that one of the network's tokens covers.
 const LATENT: usize = 32;
 const TOKEN_PIXELS: usize = 16;
+
+/// Klein 4B joins the source, noisy tile and instruction. Its gated layer produces two FP32 rows per token.
+pub(crate) const WIDEN_BYTES: u64 = {
+    let grid = KLEIN_TILE as u64 / TOKEN_PIXELS as u64;
+    let tokens = 2 * grid * grid + 512;
+    let hidden = 3 * 3072;
+    tokens * 2 * hidden * size_of::<f32>() as u64
+};
+
 /// Added to the variances the latent is scaled by.
 const VARIANCE_EPS: f32 = 1e-4;
 /// The largest transformer file the runner opens (the published one is 2.5 GB), and the largest VAE (168 MB).
@@ -244,7 +253,7 @@ impl LoadedKlein {
                     crate::LoadError::Weights(w) => not_this_model(&w),
                     card => AiError::from(card),
                 })?;
-                let layers = if turns == Turns::On { Layers::InStrips } else { Layers::Whole };
+                let layers = crate::runner::vae_layers(side, turns == Turns::On);
                 let vae = Vae::load(&mut vae_file, &device, LATENT, device.supports_dtype(FloatDType::F16), layers).map_err(|e| not_this_model(&e))?;
                 device.sync().map_err(|_| card_failed("loading the model"))?;
                 Ok::<_, AiError>((network, vae))

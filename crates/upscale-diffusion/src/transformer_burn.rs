@@ -23,7 +23,7 @@
 //! the step itself holds one block's weights rather than all of them (runner.rs).
 
 use crate::config::{Config, LATENT_CHANNELS};
-use crate::quantize::{Q8_BLOCK_BYTES, q8_0};
+use crate::quantize::{Q8_BLOCK_BYTES, packed_row_bytes, q8_0};
 use crate::weights::{Dtype, Weights, WeightsError};
 use crate::{Fault, LoadError};
 use burn::prelude::*;
@@ -179,17 +179,17 @@ impl HostLinear {
 }
 
 /// One block's weights in the processor's memory.
-struct HostBlock {
-    query: HostLinear,
-    key: HostLinear,
-    value: HostLinear,
-    out: HostLinear,
-    query_norm: TensorData,
-    key_norm: TensorData,
-    ff_in: HostLinear,
-    ff_out: HostLinear,
-    modulation: TensorData,
-    bias: TensorData,
+struct HostBlock<L = HostLinear, T = TensorData> {
+    query: L,
+    key: L,
+    value: L,
+    out: L,
+    query_norm: T,
+    key_norm: T,
+    ff_in: L,
+    ff_out: L,
+    modulation: T,
+    bias: T,
 }
 
 impl HostBlock {
@@ -326,7 +326,7 @@ impl HostTransformer {
                 Blocks::Stream { file, config, quantize } => {
                     let mut weights = file.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let mut reader = Reader { weights: &mut weights, quantize: *quantize, scheme: scheme(device) };
-                    let block = reader.block(config, i).map_err(|e| Fault::Failed(e.to_string()))?;
+                    let block = reader.block(config, i).map_err(Fault::Load)?;
                     uploaded(&block)
                 }
             }
@@ -367,7 +367,7 @@ fn scheme(device: &Device) -> QuantScheme {
 /// Splits Q8_0 blocks (an f16 scale, then 32 signed bytes) into values and scales; `None` unless they are exactly the
 /// blocks of `values` numbers.
 fn unpack(packed: &[u8], values: usize) -> Option<(Vec<i8>, Vec<f32>)> {
-    if !values.is_multiple_of(32) || packed.len() != values / 32 * Q8_BLOCK_BYTES {
+    if !values.is_multiple_of(32) || packed.len() != packed_row_bytes(values).ok()? {
         return None;
     }
     let mut q = Vec::with_capacity(values);
@@ -386,8 +386,14 @@ struct Reader<'a> {
     scheme: QuantScheme,
 }
 
-impl Reader<'_> {
-    fn block(&mut self, config: &Config, i: usize) -> Result<HostBlock, LoadError> {
+// Keep one list of tensor names and shapes for header checks and payload reads.
+trait BlockReader {
+    type Linear;
+    type Data;
+    fn floats<const D: usize>(&mut self, name: &str, shape: [usize; D]) -> Result<Self::Data, LoadError>;
+    fn linear(&mut self, prefix: &str, input: usize, output: usize, bias: bool, kind: Kind) -> Result<Self::Linear, LoadError>;
+
+    fn block(&mut self, config: &Config, i: usize) -> Result<HostBlock<Self::Linear, Self::Data>, LoadError> {
         let (width, head, timesteps) = (config.model_dim, config.head_dim(), config.baked_timesteps.len());
         let p = format!("visual_transformer_blocks.{i}");
         Ok(HostBlock {
@@ -403,6 +409,50 @@ impl Reader<'_> {
             bias: self.floats(&format!("{p}.xattn_bias_table"), [timesteps, width])?,
         })
     }
+}
+
+pub(crate) fn check_blocks(mut weights: &Weights, config: &Config) -> Result<(), LoadError> {
+    for i in 0..config.num_visual_blocks {
+        weights.block(config, i)?;
+    }
+    Ok(())
+}
+
+impl BlockReader for &Weights {
+    type Linear = ();
+    type Data = ();
+
+    fn floats<const D: usize>(&mut self, name: &str, shape: [usize; D]) -> Result<(), LoadError> {
+        match self.checked_entry(name, &shape)?.dtype {
+            Dtype::Bf16 | Dtype::F32 => Ok(()),
+            _ => Err(WeightsError::Dtype(name.to_owned()).into()),
+        }
+    }
+
+    fn linear(&mut self, prefix: &str, input: usize, output: usize, bias: bool, kind: Kind) -> Result<(), LoadError> {
+        let name = format!("{prefix}.weight");
+        if self.entry(&name)?.dtype == Dtype::U8 {
+            self.checked_entry(&name, &packed_shape(&name, kind, input, output)?)?;
+        } else {
+            self.floats(&name, [output, input])?;
+        }
+        if bias {
+            self.floats(&format!("{prefix}.bias"), [output])?;
+        }
+        Ok(())
+    }
+}
+
+fn packed_shape(name: &str, kind: Kind, input: usize, output: usize) -> Result<[usize; 2], WeightsError> {
+    if kind != Kind::Block || !input.is_multiple_of(32) {
+        return Err(WeightsError::Config(format!("{name} is 8-bit where this model keeps it in full")));
+    }
+    Ok([output, packed_row_bytes(input)?])
+}
+
+impl BlockReader for Reader<'_> {
+    type Linear = HostLinear;
+    type Data = TensorData;
 
     /// The tensor `name` of `shape` in f32 (exact for BF16 and f32 files).
     fn floats<const D: usize>(&mut self, name: &str, shape: [usize; D]) -> Result<TensorData, LoadError> {
@@ -414,10 +464,7 @@ impl Reader<'_> {
     fn linear(&mut self, prefix: &str, input: usize, output: usize, bias: bool, kind: Kind) -> Result<HostLinear, LoadError> {
         let name = format!("{prefix}.weight");
         if self.weights.entry(&name)?.dtype == Dtype::U8 {
-            if kind != Kind::Block || !input.is_multiple_of(32) {
-                return Err(WeightsError::Config(format!("{name} is 8-bit where this model keeps it in full")).into());
-            }
-            let (_, packed) = self.weights.bytes(&name, &[output, input / 32 * Q8_BLOCK_BYTES])?;
+            let (_, packed) = self.weights.bytes(&name, &packed_shape(&name, kind, input, output)?)?;
             return self.quantized(&name, &packed, prefix, input, output, bias);
         }
         // Q8_0 packs 32 values with one scale, so the input width must divide into 32s.
@@ -431,7 +478,9 @@ impl Reader<'_> {
         let bias = if bias { Some(self.floats(&format!("{prefix}.bias"), [output])?) } else { None };
         Ok(HostLinear::Plain { weight, bias, kind })
     }
+}
 
+impl Reader<'_> {
     /// An 8-bit layer from its Q8_0 blocks, `[output, input / 32 × 34]` bytes.
     fn quantized(&mut self, name: &str, packed: &[u8], prefix: &str, input: usize, output: usize, bias: bool) -> Result<HostLinear, LoadError> {
         let (values, scales) = unpack(packed, output * input).ok_or_else(|| WeightsError::Config(format!("{name} is not whole 8-bit blocks")))?;

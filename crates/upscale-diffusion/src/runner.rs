@@ -60,6 +60,7 @@ impl From<Fault> for AiError {
     fn from(fault: Fault) -> AiError {
         match fault {
             Fault::Cancelled => AiError::cancelled(),
+            Fault::Load(error) => error.into(),
             Fault::Failed(why) if memory::allocation_failure(&why) => memory::out_of_memory(),
             Fault::Failed(why) => AiError::new(ErrorKind::Provider, format!("The graphics card could not finish the tile: {why}")),
         }
@@ -234,10 +235,57 @@ pub fn linux_adapter() -> Option<&'static AdapterInfo> {
     linux_gpu().map(|(info, _)| info)
 }
 
-/// How many output pixels fit in a single decoder buffer.
-pub fn linux_max_tile_pixels() -> Option<u64> {
-    // Even in strips the decoder stores a full layer with 256 channels.
-    linux_gpu().map(|(_, limit)| *limit / (256 * if half_precision() { 2 } else { 4 }))
+/// Storage available to one GPU buffer and the precision used by the decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuBuffer {
+    pub bytes: u64,
+    pub half: bool,
+}
+
+impl GpuBuffer {
+    pub fn fits_decoder(self, side: u32) -> bool {
+        decoder_pixels(self.bytes, self.half) >= u64::from(side).pow(2)
+    }
+
+    pub fn fits_klein(self) -> bool {
+        self.fits_decoder(crate::KLEIN_TILE) && self.bytes >= crate::klein::WIDEN_BYTES
+    }
+}
+
+/// The driver limit on the GPU selected for diffusion.
+pub fn linux_buffer() -> Option<GpuBuffer> {
+    linux_gpu().map(|(_, limit)| GpuBuffer { bytes: *limit, half: half_precision() })
+}
+
+// Even in strips the decoder stores a full layer with 256 channels.
+fn decoder_pixels(limit: u64, half: bool) -> u64 {
+    limit / (256 * if half { 2 } else { 4 })
+}
+
+pub(crate) fn vae_layers(side: usize, taking_turns: bool) -> Layers {
+    if taking_turns || apple_vulkan() {
+        return Layers::InStrips;
+    }
+    linux_gpu().map_or(Layers::Whole, |(_, limit)| layers_for_buffer(*limit, side))
+}
+
+fn layers_for_buffer(limit: u64, side: usize) -> Layers {
+    // Whole-layer normalization expands even a half-precision decoder to f32.
+    if decoder_pixels(limit, false) < (side as u64).saturating_pow(2) { Layers::InStrips } else { Layers::Whole }
+}
+
+#[test]
+fn decoder_storage_and_whole_layer_normalization_have_different_limits() {
+    let pixels = 1024 * 1024;
+    assert_eq!(layers_for_buffer(512 << 20, 1024), Layers::InStrips);
+    assert_eq!(layers_for_buffer((1 << 30) - 1, 1024), Layers::InStrips);
+    assert_eq!(layers_for_buffer(1 << 30, 1024), Layers::Whole);
+    assert_eq!(layers_for_buffer(768 << 20, 768), Layers::Whole);
+    for (half, limit) in [(true, 512 << 20), (false, 1 << 30)] {
+        assert!(decoder_pixels(limit - 1, half) < pixels);
+        assert_eq!(decoder_pixels(limit, half), pixels);
+        assert!(decoder_pixels(limit + 1, half) >= pixels);
+    }
 }
 
 /// Integrated adapters share the system's memory budget.
@@ -464,6 +512,10 @@ impl LoadedDiffusion {
         // Every header is checked before anything reaches a graphics card.
         let mut transformer_weights = Weights::open(transformer).map_err(|e| not_this_model(&e))?;
         let mut vae_weights = Weights::open(&vae_path).map_err(|e| not_this_model(&e))?;
+        let packed = transformer_weights.holds(Dtype::U8);
+        if packed && turns == Turns::On && engine == TransformerEngine::Burn {
+            crate::transformer_burn::check_blocks(&transformer_weights, &config)?;
+        }
         // Off the Mac the transformer runs on Burn: Candle reaches a graphics card here through Metal only.
         if engine == TransformerEngine::Candle && !cfg!(target_os = "macos") {
             return Err(AiError::unsupported("Candle reaches only a Mac's graphics card; elsewhere this model runs on Burn."));
@@ -476,7 +528,6 @@ impl LoadedDiffusion {
         if !graphics_card_answers() {
             return Err(no_card());
         }
-        let packed = transformer_weights.holds(Dtype::U8);
         let stream = Lease::take();
         let loaded = stream.executes(|| -> Result<(Network, Vae, bool), AiError> {
             let burn = device();
@@ -492,7 +543,7 @@ impl LoadedDiffusion {
             };
             let half = burn.supports_dtype(FloatDType::F16);
             // Uploading one block at a time and decoding in strips both reduce peak GPU memory.
-            let layers = if matches!(network, Network::Waiting(_)) { Layers::InStrips } else { Layers::Whole };
+            let layers = vae_layers(config.tile(), matches!(network, Network::Waiting(_)));
             let vae = gpu_work("loading the model", || {
                 let vae = Vae::load(&mut vae_weights, &burn, LATENT_CHANNELS, half, layers)?;
                 burn.sync().map_err(|e| LoadError::Card(format!("{e:?}")))?;
