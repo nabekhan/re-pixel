@@ -812,7 +812,9 @@ pub struct Needs {
     /// This computer's memory, where it can be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_here: Option<u64>,
-    /// On a PC, the memory of its own the graphics card needs, in bytes; a Mac's card shares the computer's memory.
+    /// Whether the installer found too little system memory.
+    pub memory_short: bool,
+    /// Required dedicated graphics memory in bytes. Integrated GPUs share system memory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub card_memory: Option<u64>,
     /// On a PC, the graphics card the model would run on, where one answered.

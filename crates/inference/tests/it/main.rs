@@ -147,10 +147,16 @@ fn candle_cpu() -> repixel_upscale_candle::Device {
 #[test]
 fn installing_again_moves_an_earlier_processor_choice_to_the_graphics_card() {
     let gpu = if cfg!(target_os = "macos") { "Metal GPU" } else { "graphics card" };
-    if !((cfg!(target_os = "macos") || repixel_upscale_diffusion::linux_shared_gpu()) && repixel_upscale_burn::graphics_card_answers()) {
-        eprintln!("skipped: no graphics card answers here");
-        return;
+    let shared = cfg!(target_os = "macos") || repixel_upscale_diffusion::linux_shared_gpu();
+    let available = repixel_upscale_burn::graphics_card_answers();
+    if std::env::var("REPIXEL_GPU_REQUIRED").as_deref() == Ok("1") {
+        assert!(available, "the upscaler needs a working GPU");
+        if cfg!(target_os = "linux") {
+            assert!(repixel_upscale_diffusion::linux_adapter().is_some(), "missing Linux hardware adapter");
+        }
     }
+    let fallback = repixel_upscale_candle::devices_label(&repixel_upscale_candle::devices());
+    let expected = if shared && available { gpu } else { fallback.as_str() };
     let dir = tempfile::tempdir().unwrap();
     // A tiny 4x SRVGG network keeps the binding test independent of downloaded checkpoints.
     let pth = dir.path().join("general.safetensors");
@@ -169,7 +175,7 @@ fn installing_again_moves_an_earlier_processor_choice_to_the_graphics_card() {
     let store = dir.path().join("connections.json");
     let inference = Inference::with_store(&store).unwrap();
     let first = inference.install_upscaler(&pth).unwrap();
-    assert_eq!(inference.devices_label().as_deref(), Some(gpu), "a fresh install chooses the card");
+    assert_eq!(inference.devices_label().as_deref(), Some(expected), "a fresh install chooses the preferred device");
     // What an earlier version did, in another store: the processor route alone, as the tool's choice.
     let feature = repixel_inference::upscale_feature().unwrap();
     let old = tempfile::tempdir().unwrap();
@@ -185,9 +191,9 @@ fn installing_again_moves_an_earlier_processor_choice_to_the_graphics_card() {
     );
     old_desk.enable_native_with(&feature, "candle", &first.weights).unwrap();
     let earlier = Inference::with_store(&old_store).unwrap();
-    assert_ne!(earlier.devices_label().as_deref(), Some(gpu), "the earlier install runs on the processor route");
+    assert_eq!(earlier.devices_label().as_deref(), Some(fallback.as_str()), "the earlier install uses Candle");
     earlier.install_upscaler(&pth).unwrap();
-    assert_eq!(earlier.devices_label().as_deref(), Some(gpu), "installing again moves it to the card");
+    assert_eq!(earlier.devices_label().as_deref(), Some(expected), "installing again selects the preferred device");
 }
 
 /// Version 0.2.1 and earlier registered the art, text and repair routes under the id of the model whose network they
@@ -346,7 +352,7 @@ fn a_graphics_card_is_accepted_at_the_persons_risk_only_where_its_memory_cannot_
         assert!(after.unread_card == Some(UnreadCard::Accepted) && after.refusal.is_none(), "{after:?}");
         assert!(inference.status(UpscaleModel::FineDetail) != UpscaleStatus::Unavailable { reason: before.refusal.unwrap_or_default() });
     } else {
-        // A Mac, Linux, no card, or a card whose memory was read (a small one is refused outright): nothing changes.
+        // Shared memory, known VRAM or another failed requirement leaves nothing to confirm.
         // The free disk is read live, and other tests write files meanwhile, so it alone is left out.
         assert!(accepted.is_err(), "nothing to accept here, yet it was accepted");
         let without_free_disk = |room: repixel_inference::Room| repixel_inference::Room { disk_free: None, ..room };

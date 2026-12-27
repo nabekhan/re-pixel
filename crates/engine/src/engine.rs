@@ -644,6 +644,7 @@ impl Engine {
             folder: room.folder,
             memory: room.memory,
             memory_here: room.memory_here,
+            memory_short: room.memory_short,
             card_memory: room.card_memory,
             card_memory_here: room.card_here.as_ref().and_then(|c| c.memory),
             unread_card: room.unread_card.map(|u| match u {
@@ -793,7 +794,7 @@ impl Engine {
             if !matches!(model, DownloadModel::FineDetail | DownloadModel::Dust) {
                 return Err(EngineError::NotReady("accept_unread_card applies only to the fine-detail model and the dust and color model.".to_owned()));
             }
-            inference.accept_unread_card().map_err(|e| EngineError::NotReady(e.to_string()))?;
+            inference.accept_unread_card_for(model.what()).map_err(|e| EngineError::NotReady(e.to_string()))?;
             self.events.push(Event::ModelsChanged);
         }
         check_terms(model, accepted)?;

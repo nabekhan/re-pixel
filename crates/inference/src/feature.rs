@@ -444,12 +444,12 @@ fn large_requirements() -> &'static str {
     } else if cfg!(target_os = "linux") {
         "Needs a working Vulkan or OpenGL GPU and 15 GiB of reported system memory. Dedicated graphics cards need 4 GB of VRAM."
     } else {
-        "Needs a graphics card with at least 4 GB of its own memory and a PC with at least 16 GB of memory."
+        "Needs a graphics card with at least 4 GB of its own memory and 15 GiB of reported system memory."
     }
 }
 
-/// The fine-detail tool: capability `image.upscale`, one source tile in, run on a Mac's graphics card by Candle and
-/// Burn. Its three files come from the publisher when the person asks; the transformer is converted to RePixel's
+/// The fine-detail tool: capability `image.upscale`, one source tile in, run on the selected GPU.
+/// Its three files come from the publisher when the person asks; the transformer is converted to RePixel's
 /// 8-bit file when it is installed, then deleted.
 pub fn fine_detail_feature() -> Result<Feature, String> {
     let mit = |note: &str| Licence {

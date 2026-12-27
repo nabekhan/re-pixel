@@ -104,10 +104,10 @@ System Settings → Privacy & Security → Open Anyway. On Windows, choose More 
 | | Upscaling models | Fine detail, Remove dust and scratches, Colorize |
 |---|---|---|
 | **macOS** | Apple silicon | Apple silicon and 16 GB of RAM |
-| **Windows** | A graphics card for most models; General and Art run without one | A graphics card with 4 GB of VRAM, and 16 GB of RAM |
+| **Windows** | A graphics card for most models; General and Art run without one | A graphics card with 4 GB of VRAM and 15 GiB of RAM reported by Windows (typically 16 GB installed) |
 | **Linux** (preview) | General and Art can run on the CPU | Experimental. Hardware Vulkan or OpenGL GPU and 15 GiB of reported RAM. Dedicated cards need 4 GB of VRAM |
 
-Linux checks the GPU before downloading these large models. Integrated GPUs share system memory. If RePixel cannot read a dedicated card's memory, it asks you to confirm its capacity. See [Linux hardware checks](docs/hardware-support.md#linux-hardware-checks).
+Linux checks whether the GPU can run a calculation and fit a full image layer in one buffer before downloading these models. Integrated GPUs share system memory. If RePixel cannot read a dedicated card's memory, it asks you to confirm its capacity. See [Linux hardware checks](docs/hardware-support.md#linux-hardware-checks).
 
 Fine detail also needs disk space: an 8.1 GB download, about 13 GB free while it installs, and 4.2 GB kept after.
 Removing dust and scratches and Colorize share one 2.6 GB download. RePixel checks all of this before downloading either and tells you

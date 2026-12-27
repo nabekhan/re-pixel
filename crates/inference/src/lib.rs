@@ -310,6 +310,17 @@ impl Inference {
         }
     }
 
+    /// Check dedicated VRAM once per run. Shared GPUs use system memory.
+    pub fn before_run(&self, model: UpscaleModel) -> Result<(), String> {
+        if model == UpscaleModel::FineDetail
+            && room::System::here() == room::System::LinuxDedicated
+            && let Some(card) = card::this_card()
+        {
+            return room::fine_detail_run_fits(&card.name, card::available_now());
+        }
+        Ok(())
+    }
+
     /// Whether `model` can run now, as the shared client resolves its tool. Fine detail is unavailable where this
     /// computer does not meet its requirements, whatever the shared store holds ([`room`]).
     pub fn status(&self, model: UpscaleModel) -> UpscaleStatus {
@@ -767,7 +778,7 @@ impl Inference {
         // Both routes read the same file. The preferred one is registered first, so it is the one bound when the tool
         // had no choice yet.
         let card = repixel_upscale_burn::graphics_card_answers();
-        let gpu = card && (cfg!(target_os = "macos") || repixel_upscale_diffusion::linux_shared_gpu());
+        let gpu = room::System::here().prefers_gpu(card);
         let mut engines = vec![repixel_upscale_candle::ENGINE];
         if card {
             engines.insert(usize::from(!gpu), repixel_upscale_burn::ENGINE);

@@ -709,7 +709,10 @@ fn the_fine_detail_model_says_what_it_is_and_its_download_shows_what_it_needs_fi
         // A PC: its graphics card's own memory and the PC's.
         assert!(row("Graphics card", "Needs 4 GB of its own"), "the card it needs: {shown:?}");
     }
-    assert!(row("Memory", if cfg!(target_os = "linux") { "Needs 15 GB" } else { "Needs 16 GB" }), "the memory it needs: {shown:?}");
+    assert!(
+        row("Memory", if cfg!(any(windows, target_os = "linux")) { "Needs 15 GiB reported" } else { "Needs 16 GiB reported" }),
+        "the memory it needs: {shown:?}"
+    );
     // The model is named under the title; what it is waits on its own tab.
     assert!(shown.iter().any(|t| t == "Kandinsky ImageSR 2.0"), "the model's name: {shown:?}");
     assert!(!shown.iter().any(|t| t == "About 4 billion"), "its details are on their own tab: {shown:?}");
@@ -976,7 +979,10 @@ fn without_the_dust_model_the_panel_offers_its_download_and_shows_what_it_needs_
     fixture.click(&button).settle();
     let shown = texts(&fixture);
     assert!(shown.iter().any(|t| t == "FLUX.2 [klein] 4B"), "the window names the model: {shown:?}");
-    assert!(shown.iter().any(|t| t == if cfg!(target_os = "linux") { "Needs 15 GB" } else { "Needs 16 GB" }), "and the memory it needs: {shown:?}");
+    assert!(
+        shown.iter().any(|t| t == if cfg!(any(windows, target_os = "linux")) { "Needs 15 GiB reported" } else { "Needs 16 GiB reported" }),
+        "and the memory it needs: {shown:?}"
+    );
     assert!(app.borrow().as_ref().is_some_and(|a| a.last_error().is_none() && a.engine().state().jobs.is_empty()), "nothing started");
 }
 

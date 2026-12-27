@@ -15,8 +15,7 @@ Removing dust and scratches has run on the same PC (reported 2026-12-22); its sp
 Colorize uses the same model with the same work as one of its tiles. There it took 180–219 s for a 1067 × 1600 picture,
 loading included, with at most 3.7 GB of the card's memory for RePixel and 5.0 GB in use on the whole card (2026-12-25).
 A large scan has many tiles, so removing its dust can take hours on such a card; that is worked out, not measured.
-Fine detail is offered on Windows PCs with a graphics card with at least 4 GB of its own memory and at least 16 GB of
-memory ([below](#fine-detail-on-a-pc-2026-12-09-rtx-3070-8-gb), [4 GB](#fine-detail-on-a-4-gb-card-2026-12-11)). On
+Fine detail on Windows needs a graphics card with at least 4 GB of its own memory. Windows must report at least 15 GiB of system RAM. A PC with 16 GB installed can reserve some RAM for hardware ([below](#fine-detail-on-a-pc-2026-12-09-rtx-3070-8-gb), [4 GB](#fine-detail-on-a-4-gb-card-2026-12-11)). On
 Linux (a preview since 0.3.0) the window has run from source on one desktop, KDE on Wayland
 ([issue 7](https://github.com/juansebsol/re-pixel/issues/7)), and the packages are installed and their CLI run on
 GitHub's Ubuntu and Fedora machines, x86_64 and aarch64, which have no graphics card
@@ -28,12 +27,38 @@ an earlier community test with the Linux restriction removed, it ran on an AMD R
 
 RePixel matches Burn's selected GPU to a Vulkan or OpenGL adapter and checks that it can compute. Software renderers and unidentified adapters cannot download Fine detail or the shared dust and color model. Both need at least 15 GiB of reported RAM on Linux. A nominal 16 GB computer may reserve some RAM for hardware.
 
+The driver also limits the size of a single GPU buffer. Even in low memory mode the decoder stores a full layer of 256 channels. Fine detail needs a buffer of 512 MiB with FP16 or 1 GiB with FP32. Dust removal and colorization need 360 MiB with FP16 or 576 MiB with FP32. Their FP16 decoder uses 288 MiB, but the transformer still produces a 360 MiB FP32 matrix. An Apple M1 tested on Linux exposed a 128 MiB OpenGL limit, so these models cannot run on that configuration.
+
 General and Art prefer the GPU on integrated Linux systems. Dedicated cards use block transfers for large models and require 4 GB of graphics memory. If the driver does not expose its size, confirm the capacity before downloading. Linux time estimates appear after a local run.
+
+For dedicated Linux cards RePixel reads VRAM from the selected PCI device through sysfs or NVIDIA's `nvidia-smi`. Before the first Fine detail tile it checks the available VRAM again, including allocations held by this process. The check uses the same 3.5 GiB reported minimum as installation on a nominal 4 GB card. On AMD, RePixel treats available VRAM as unknown if it cannot read a process record, identify an AMD client’s card or read that client’s VRAM usage. An explicit zero still counts as zero. On NVIDIA, RePixel uses the single-card XML report to include Vulkan graphics processes. Linux's `timeout` stops each NVIDIA query after two seconds. If either tool is missing or the report is incomplete, the measurement is unknown. An unknown free-memory reading does not block a run.
+
+Fine detail defaults to low memory mode on Linux. It uploads one block at a time and processes large layers in strips. On shared GPUs it reads each packed block from the open weights file as needed. Each tile reads the file again. On Linux, stride-one VAE convolutions use matrix products. The transformer uses half precision for 8-bit products and attention where the GPU supports FP16 and lacks BF16. On integrated GPUs, set `REPIXEL_FINE_DETAIL_MEMORY=auto` to keep weights on the GPU and retry once in low memory mode after a recognized allocation failure. Use `unified` to disable the retry or `low` to start with strips. A device reset or an operating system kill ends the run.
+
+### Experimental Vulkan on Apple silicon
+
+On ARM64 Linux, start this build with `REPIXEL_APPLE_VULKAN=1 repixel` to let the diffusion models use an integrated Apple M-series Vulkan adapter even if it reports no conformance version. Only enable this for testing. If setup fails, RePixel falls back to normal GPU selection and buffer checks. Unset the variable to restore the default. The 128 MiB OpenGL limit on the tested M1 still prevents Fine detail from running through OpenGL.
+
+The experimental path submits up to two GPU tasks at once. On FP16 adapters it limits each storage binding to at most 512 MiB, which also bounds CubeCL’s bandwidth probe. The VAE processes large layers in strips even when the transformer stays on the GPU. It caps the usual FP32 convolution scratch matrix at 32 MiB and releases unused buffers before each change in spatial resolution. At synchronized layer and block boundaries, it checks Linux memory pressure. When the ten-second `full` average reaches 1%, it releases idle GPU buffers and pauses for 16 ms. A missing pressure file leaves the computation running.
+
+A [16 GB M1 run](progress/2026-12-26-linux-fine-detail-m1.md) finished a Fine detail tile at 4× in 296 seconds. The reference crop scored 48.05 dB against the publisher’s image. The [follow-up memory tests](progress/2026-12-26-m1-memory.md) measured process RAM and Wayland frame intervals. Other chips and drivers may differ.
+
+### Checking a Linux build
 
 Run the synthetic GPU tests from the checkout before reporting hardware support. The flag makes a missing hardware adapter fail the test. Record the adapter and any skipped checks. Full model comparisons still require cached weights.
 
 ```sh
-REPIXEL_GPU_REQUIRED=1 cargo test -p repixel-upscale-diffusion --test it -- --nocapture --test-threads=1
+REPIXEL_GPU_REQUIRED=1 cargo test -p repixel-upscale-diffusion -p repixel-inference --test it -- --nocapture --test-threads=1
+```
+
+To compare memory modes on an integrated Linux GPU, put the verified Fine detail files in `models/cache/kandinsky-imagesr-2.0/`. Run the same 4× tile in separate processes. The test reports load time, tile time and image quality against the publisher’s reference crop.
+
+```sh
+for mode in low auto unified; do
+  echo "$mode"
+  REPIXEL_GPU_REQUIRED=1 REPIXEL_MODELS_REQUIRED=1 REPIXEL_FINE_DETAIL_MEMORY="$mode" \
+    cargo test -p repixel-upscale-diffusion --test it the_installed_runner_matches_the_publisher_on_a_real_tile -- --exact --nocapture
+done
 ```
 
 RePixel keeps two questions apart: what draws the window (the framework's wgpu renderer) and what runs a model

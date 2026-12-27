@@ -1292,15 +1292,18 @@ fn overview(ui: &mut Ui, tr: &Tr, bytes: u64, files: &[repixel_engine::FileTerms
         let wanted = needs.memory >> 30;
         let (icon, memory) = match needs.memory_here {
             Some(here) => {
-                let short = whole_gb(here) < wanted;
-                let words = if short && refused { tr.t("only {} GB") } else { tr.t("{} GB") };
+                let short = needs.memory_short;
+                let words = if short && refused { tr.t("only {} GiB") } else { tr.t("{} GiB") };
                 let (icon, tone) = mark(short);
-                (icon, Some((format!("{this}: {}", words.replace("{}", &whole_gb(here).to_string())), tone)))
+                // Keep a shortfall visible even one byte below the threshold.
+                let hundredths = (u128::from(here) * 100) >> 30;
+                let shown = format!("{:.2}", hundredths as f64 / 100.0);
+                (icon, Some((format!("{this}: {}", words.replace("{}", &shown)), tone)))
             }
             None => ("info", None),
         };
         Divider::horizontal().show(ui);
-        check_row(ui, icon, tr.t("Memory"), Some(tr.t("Needs {} GB").replace("{}", &wanted.to_string())), memory);
+        check_row(ui, icon, tr.t("Memory"), Some(tr.t("Needs {} GiB reported").replace("{}", &wanted.to_string())), memory);
         if let Some(tile) = needs.seconds_per_tile {
             let speed = tr.t("About {} per 1024-pixel square").replace("{}", &crate::panels::duration_text(tr, tile));
             let mut on = if cfg!(target_os = "macos") { tr.t("Measured on an Apple M4") } else { tr.t("Measured on an RTX 3070") };
@@ -1368,7 +1371,7 @@ fn problems(tr: &Tr, needs: &repixel_engine::Needs, refusal: &str) -> (String, V
     if needs.card_memory.zip(needs.card_memory_here).is_some_and(|(wanted, here)| whole_gb(here) < wanted >> 30) {
         reasons.push(tr.t("This graphics card has too little memory of its own."));
     }
-    if needs.memory_here.is_some_and(|here| whole_gb(here) < needs.memory >> 30) {
+    if needs.memory_short {
         reasons.push(tr.t("This computer has too little memory."));
     }
     let first = if reasons.is_empty() { refusal.to_owned() } else { reasons.remove(0) };
